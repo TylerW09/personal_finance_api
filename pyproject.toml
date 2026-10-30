@@ -9,12 +9,12 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.162.0",
+    "psycopg[binary]>=3.3.6",
     "pytest>=9.1.1",
+    "python-dotenv>=1.2.4",
+    "sqlalchemy>=2.1.6",
     "uvicorn[standard]>=0.54.0",
 ]
-
-[project.scripts]
-personal-finance-api = "personal_finance_api:main"
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]

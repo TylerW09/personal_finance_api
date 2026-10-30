@@ -1,5 +1,5 @@
 from fastapi.testclient import TestClient
-from main import app
+from personal_finance_api.main import app
 
 client = TestClient(app)
 
