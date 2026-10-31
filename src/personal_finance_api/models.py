@@ -1,5 +1,6 @@
 from sqlalchemy import Column, Integer, String, DateTime, func, ForeignKey, Numeric
 from personal_finance_api.database import Base
+from sqlalchemy.orm import relationship
 
 class User(Base):
     __tablename__ = "users"
@@ -10,6 +11,7 @@ class User(Base):
     first_name = Column(String,  nullable=False)
     last_name = Column(String, nullable=False)
     created_at = Column(DateTime, nullable=False, server_default=func.now())
+    accounts = relationship("Account", back_populates="user")
 
 class Account(Base):
     __tablename__ = "accounts"
@@ -21,3 +23,4 @@ class Account(Base):
     balance = Column(Numeric(12, 2), nullable=False, server_default="0.00")
     currency = Column(String(3), nullable=False, server_default="USD")
     created_at = Column(DateTime, nullable=False, server_default=func.now())
+    user = relationship("User", back_populates="accounts")

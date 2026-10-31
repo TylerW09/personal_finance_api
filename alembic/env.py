@@ -1,7 +1,12 @@
 from logging.config import fileConfig
 from alembic import context
-from personal_finance_api.database import Base, engine
+from personal_finance_api.database import Base
+from sqlalchemy import create_engine
 import personal_finance_api.models
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
 
 
 # this is the Alembic Config object, which provides
@@ -49,23 +54,41 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+
+
 def run_migrations_online() -> None:
-    """Run migrations in 'online' mode.
+    """Run migrations in online mode."""
 
-    In this scenario we need to create an Engine
-    and associate a connection with the context.
+    alembic_env = os.getenv("ALEMBIC_ENV")
 
-    """
-    connectable = engine
-  
-
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection, target_metadata=target_metadata
+    if alembic_env == "development":
+        database_url = os.getenv("DATABASE_URL")
+    elif alembic_env == "test":
+        database_url = os.getenv("TEST_DATABASE_URL")
+    else:
+        raise ValueError(
+            "ALEMBIC_ENV must be either 'development' or 'test'."
         )
 
-        with context.begin_transaction():
-            context.run_migrations()
+    if not database_url:
+        raise ValueError(
+            f"Database URL is not configured for {alembic_env}."
+        )
+
+    connectable = create_engine(database_url)
+
+    try:
+        with connectable.connect() as connection:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata
+            )
+
+            with context.begin_transaction():
+                context.run_migrations()
+    finally:
+        connectable.dispose()
+
 
 
 if context.is_offline_mode():
