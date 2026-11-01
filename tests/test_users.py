@@ -69,4 +69,34 @@ def test_password_hashed_before_stored(client, session):
     data = response.json()
     assert "password" not in data
     assert "hashed_password" not in data
-   
+
+
+def test_register_duplicate_email(client):
+    # First registration should succeed
+    response = client.post(
+        "/users/register",
+        json={
+            "email": "test@example.com",
+            "password": "password123",
+            "first_name": "Test",
+            "last_name": "User"
+        }
+    )
+
+    assert response.status_code == 201
+
+    # Second registration with the same email should fail
+    duplicate_response = client.post(
+        "/users/register",
+        json={
+            "email": "test@example.com",
+            "password": "password456",
+            "first_name": "Another",
+            "last_name": "User"
+        }
+    )
+
+    assert duplicate_response.status_code == 409
+    assert duplicate_response.json()["detail"] == (
+        "Email address is already registered"
+    )

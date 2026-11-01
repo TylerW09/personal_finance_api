@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from personal_finance_api.database import get_db
@@ -14,6 +14,17 @@ def register_user(
     user: UserCreate,
     db: Session = Depends(get_db)
 ):
+    
+    existing_user = db.query(User).filter(
+    User.email == user.email
+).first()
+
+    if existing_user:
+        raise HTTPException(
+        status_code=409,
+        detail="Email address is already registered"
+    )
+
     hashed_password = hash_password(user.password)
 
     db_user = User(
