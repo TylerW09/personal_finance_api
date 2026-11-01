@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from personal_finance_api.database import get_db
 from personal_finance_api.models import User
@@ -35,7 +36,15 @@ def register_user(
     )
 
     db.add(db_user)
-    db.commit()
-    db.refresh(db_user)
+
+    try:
+        db.commit()
+        db.refresh(db_user)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Email address is already registered"
+        )
 
     return db_user
