@@ -1,0 +1,30 @@
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+
+from personal_finance_api.database import get_db
+from personal_finance_api.models import User
+from personal_finance_api.schemas.user import UserCreate, UserResponse
+from personal_finance_api.security import hash_password
+
+router = APIRouter()
+
+
+@router.post("/register", response_model=UserResponse, status_code=201)
+def register_user(
+    user: UserCreate,
+    db: Session = Depends(get_db)
+):
+    hashed_password = hash_password(user.password)
+
+    db_user = User(
+        email=user.email,
+        hashed_password=hashed_password,
+        first_name=user.first_name,
+        last_name=user.last_name
+    )
+
+    db.add(db_user)
+    db.commit()
+    db.refresh(db_user)
+
+    return db_user

@@ -3,8 +3,13 @@ from fastapi import Depends
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from personal_finance_api.database import get_db
+from personal_finance_api.routes import users
 
 app = FastAPI()
+
+
+app.include_router(users.router, prefix="/users", tags=["users"])
+
 
 @app.get("/health")
 def health_check():
