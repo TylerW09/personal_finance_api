@@ -175,3 +175,60 @@ def test_nonexistent_user_login(client):
 
     assert login_response.status_code == 401
     assert login_response.json()["detail"] == "Invalid email or password"
+
+
+def test_authenticated_request(client):
+    registration_response = client.post(
+        "/users/register",
+        json={
+            "email": "test@example.com",
+            "password": "password123",
+            "first_name": "Test",
+            "last_name": "User"
+        }
+    )
+
+    assert registration_response.status_code == 201
+
+    login_response = client.post(
+        "/users/login",
+        json={
+            "email": "test@example.com",
+            "password": "password123"
+        }
+    )
+
+    assert login_response.status_code == 200
+    access_token = login_response.json()["access_token"]
+
+    authenticated_request_response = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {access_token}"}
+    )
+
+    assert authenticated_request_response.status_code == 200
+    user_data = authenticated_request_response.json()
+    assert user_data["email"] == "test@example.com"
+    assert user_data["first_name"] == "Test"
+    assert user_data["last_name"] == "User"
+    assert "hashed_password" not in user_data
+    assert "password" not in user_data
+
+
+def test_missing_token_request(client):
+    response = client.get(
+        "/users/me"
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Not authenticated"
+
+
+def test_invalid_token_request(client):
+    response = client.get(
+        "/users/me",
+        headers={"Authorization": "Bearer invalid_token"}
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Could not validate credentials"

@@ -2,6 +2,8 @@ from pwdlib import PasswordHash
 import os
 from datetime import datetime, timedelta, timezone
 
+from fastapi.security import OAuth2PasswordBearer
+
 import jwt
 from dotenv import load_dotenv
 
@@ -40,5 +42,7 @@ def verify_access_token(token: str):
         return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
     except jwt.InvalidTokenError:
         return None
-   
+
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="users/login")
        
