@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 from personal_finance_api.main import app
 from personal_finance_api.database import get_db
 from personal_finance_api.models import User
-from personal_finance_api.security import verify_password
+from personal_finance_api.security import verify_password, verify_access_token
 
 @pytest.fixture
 def client(session):
@@ -100,3 +100,78 @@ def test_register_duplicate_email(client):
     assert duplicate_response.json()["detail"] == (
         "Email address is already registered"
     )
+
+
+def test_successful_login(client):
+    registration_response = client.post(
+        "/users/register",
+        json={
+            "email": "test@example.com",
+            "password": "password123",
+            "first_name": "Test",
+            "last_name": "User"
+        }
+    )
+
+    assert registration_response.status_code == 201
+
+    registered_user = registration_response.json()
+    registered_user_id = registered_user["id"]
+
+    login_response = client.post(
+        "/users/login",
+        json={
+            "email": "test@example.com",
+            "password": "password123"
+        }
+    )
+
+    assert login_response.status_code == 200
+
+    login_data = login_response.json()
+
+    assert "access_token" in login_data
+    assert login_data["token_type"] == "bearer"
+
+    decoded_token = verify_access_token(login_data["access_token"])
+
+    assert decoded_token is not None
+    assert decoded_token["sub"] == str(registered_user_id)
+
+
+def test_incorrect_password_login(client):
+    registration_response = client.post(
+        "/users/register",
+        json={
+            "email": "test@example.com",
+            "password": "password123",
+            "first_name": "Test",
+            "last_name": "User"
+        }
+    )
+
+    assert registration_response.status_code == 201
+
+    login_response = client.post(
+        "/users/login",
+        json={
+            "email": "test@example.com",
+            "password": "wrongpassword"
+        }
+    )
+
+    assert login_response.status_code == 401
+    assert login_response.json()["detail"] == "Invalid email or password"
+
+
+def test_nonexistent_user_login(client):
+    login_response = client.post(
+        "/users/login",
+        json={
+            "email": "nonexistent@example.com",
+            "password": "password123"
+        }
+    )
+
+    assert login_response.status_code == 401
+    assert login_response.json()["detail"] == "Invalid email or password"
