@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from personal_finance_api.database import get_db
@@ -25,3 +25,37 @@ def create_account(
     db.refresh(db_account)
 
     return db_account
+
+
+@router.get("/", response_model=list[AccountResponse])
+def get_accounts(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    db_accounts = db.query(Account).filter(
+        Account.user_id == current_user.id
+    ).all()
+
+    return db_accounts
+
+
+@router.get("/{account_id}", response_model=AccountResponse)
+def get_account(
+    account_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    db_account = db.query(Account).filter(
+        Account.id == account_id,
+        Account.user_id == current_user.id
+    ).first()
+
+    if db_account is None:
+        raise HTTPException(
+             status_code=404,
+             detail="Account not found"
+    )
+
+    return db_account
+
+

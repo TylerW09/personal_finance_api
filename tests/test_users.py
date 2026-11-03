@@ -1,20 +1,5 @@
-import pytest
-from fastapi.testclient import TestClient
-from personal_finance_api.main import app
-from personal_finance_api.database import get_db
 from personal_finance_api.models import User
 from personal_finance_api.security import verify_password, verify_access_token
-
-@pytest.fixture
-def client(session):
-    def override_get_db():
-        yield session
-
-    app.dependency_overrides[get_db] = override_get_db
-
-    yield TestClient(app)
-
-    app.dependency_overrides.clear()
 
 
 def test_register_user(client):

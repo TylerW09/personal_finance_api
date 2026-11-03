@@ -1,10 +1,13 @@
-
 import os
 
 import pytest
 from dotenv import load_dotenv
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+
+from personal_finance_api.database import get_db
+from personal_finance_api.main import app
 
 load_dotenv()
 
@@ -35,3 +38,15 @@ def session():
         db.close()
         transaction.rollback()
         connection.close()
+
+
+@pytest.fixture
+def client(session):
+    def override_get_db():
+        yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    yield TestClient(app)
+
+    app.dependency_overrides.clear()
