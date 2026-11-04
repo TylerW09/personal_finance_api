@@ -499,3 +499,73 @@ def test_update_account_with_invalid_account_type(client):
 
     assert response.status_code == 422
 
+
+
+def test_delete_account_authenticated(client):
+    token = register_and_login(client)
+    account = create_account(client, token).json()
+
+    response = client.delete(
+        f"/accounts/{account['id']}",
+        headers={"Authorization": f"Bearer {token}"}
+    )
+
+    assert response.status_code == 204
+    assert response.content == b""
+
+
+def test_delete_nonexistent_account(client):
+    token = register_and_login(client)
+
+    response = client.delete(
+        "/accounts/999999",
+        headers={"Authorization": f"Bearer {token}"}
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Account not found"
+
+
+def test_user_cannot_delete_another_users_account(client):
+    token1 = register_and_login(client, "user1@example.com")
+    token2 = register_and_login(client, "user2@example.com")
+
+    account = create_account(client, token1).json()
+
+    response = client.delete(
+        f"/accounts/{account['id']}",
+        headers={"Authorization": f"Bearer {token2}"}
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Account not found"
+
+
+def test_delete_account_without_authentication(client):
+    response = client.delete("/accounts/1")
+
+    assert response.status_code == 401
+
+
+def test_deleted_account_no_longer_appears_in_account_list(client):
+    token = register_and_login(client)
+    account = create_account(client, token).json()
+
+    headers = {"Authorization": f"Bearer {token}"}
+
+    delete_response = client.delete(
+        f"/accounts/{account['id']}",
+        headers=headers
+    )
+
+    assert delete_response.status_code == 204
+
+    get_response = client.get(
+        "/accounts/",
+        headers=headers
+    )
+
+    assert get_response.status_code == 200
+    assert get_response.json() == []
+
+

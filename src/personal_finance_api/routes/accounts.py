@@ -100,6 +100,26 @@ def update_account(
     return db_account
 
 
+@router.delete("/{account_id}", status_code=204)
+def delete_account(
+    account_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    db_account = db.query(Account).filter(
+        Account.id == account_id,
+        Account.user_id == current_user.id
+    ).first()
 
+    if db_account is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Account not found"
+        )
+
+    db.delete(db_account)
+    db.commit()
+
+    return Response(status_code=204)
 
 
