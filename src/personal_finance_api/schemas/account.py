@@ -1,5 +1,5 @@
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Literal
+from typing import Literal, Optional
 from decimal import Decimal
 from datetime import datetime
 
@@ -20,5 +20,12 @@ class AccountResponse(BaseModel):
     currency: str
     created_at: datetime
     model_config = ConfigDict(from_attributes=True)
+
+
+class AccountUpdate(BaseModel):
+    account_name: Optional[str] = Field(None, min_length=1, max_length=255)
+    account_type: Optional[Literal["checking", "savings", "credit", "investment"]] = None
+    balance: Optional[Decimal] = Field(None, ge=0)
+    currency: Optional[str] = Field(None, min_length=3, max_length=3)
 
 

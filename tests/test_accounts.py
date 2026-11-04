@@ -330,3 +330,172 @@ def test_get_accounts_when_user_has_no_accounts(client):
 
     assert response.status_code == 200
     assert response.json() == []
+
+
+
+def register_and_login(client, email="test@example.com"):
+    """Register a user and return their access token."""
+    client.post(
+        "/users/register",
+        json={
+            "email": email,
+            "password": "password123",
+            "first_name": "Test",
+            "last_name": "User"
+        }
+    )
+
+    response = client.post(
+        "/users/login",
+        json={
+            "email": email,
+            "password": "password123"
+        }
+    )
+
+    return response.json()["access_token"]
+
+
+def create_account(client, token, account_name="Checking Account"):
+    """Create an account and return its response data."""
+    return client.post(
+        "/accounts/",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "account_name": account_name,
+            "account_type": "checking",
+            "balance": "1000.00",
+            "currency": "USD"
+        }
+    )
+
+
+def test_update_one_account_field(client):
+    token = register_and_login(client)
+    account = create_account(client, token).json()
+
+    response = client.patch(
+        f"/accounts/{account['id']}",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"account_name": "Emergency Savings"}
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["account_name"] == "Emergency Savings"
+    assert data["account_type"] == "checking"
+    assert float(data["balance"]) == 1000.00
+    assert data["currency"] == "USD"
+
+
+def test_update_multiple_account_fields(client):
+    token = register_and_login(client)
+    account = create_account(client, token).json()
+
+    response = client.patch(
+        f"/accounts/{account['id']}",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "account_name": "Updated Savings",
+            "account_type": "savings",
+            "balance": "2500.00"
+        }
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["account_name"] == "Updated Savings"
+    assert data["account_type"] == "savings"
+    assert float(data["balance"]) == 2500.00
+    assert data["currency"] == "USD"
+
+
+def test_update_nonexistent_account(client):
+    token = register_and_login(client)
+
+    response = client.patch(
+        "/accounts/999999",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"account_name": "Updated Account"}
+    )
+
+    assert response.status_code == 404
+
+
+def test_user_cannot_update_another_users_account(client):
+    token1 = register_and_login(client, "user1@example.com")
+    token2 = register_and_login(client, "user2@example.com")
+
+    account = create_account(client, token1).json()
+
+    response = client.patch(
+        f"/accounts/{account['id']}",
+        headers={"Authorization": f"Bearer {token2}"},
+        json={"account_name": "Unauthorized Update"}
+    )
+
+    assert response.status_code == 404
+
+
+def test_update_account_without_authentication(client):
+    response = client.patch(
+        "/accounts/1",
+        json={"account_name": "Updated Account"}
+    )
+
+    assert response.status_code == 401
+
+
+def test_update_account_with_empty_payload(client):
+    token = register_and_login(client)
+    account = create_account(client, token).json()
+
+    response = client.patch(
+        f"/accounts/{account['id']}",
+        headers={"Authorization": f"Bearer {token}"},
+        json={}
+    )
+
+    assert response.status_code == 400
+
+
+def test_update_account_with_null_value(client):
+    token = register_and_login(client)
+    account = create_account(client, token).json()
+
+    response = client.patch(
+        f"/accounts/{account['id']}",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"account_name": None}
+    )
+
+    assert response.status_code == 422
+
+
+def test_update_account_with_negative_balance(client):
+    token = register_and_login(client)
+    account = create_account(client, token).json()
+
+    response = client.patch(
+        f"/accounts/{account['id']}",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"balance": "-100.00"}
+    )
+
+    assert response.status_code == 422
+
+
+def test_update_account_with_invalid_account_type(client):
+    token = register_and_login(client)
+    account = create_account(client, token).json()
+
+    response = client.patch(
+        f"/accounts/{account['id']}",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"account_type": "crypto"}
+    )
+
+    assert response.status_code == 422
+

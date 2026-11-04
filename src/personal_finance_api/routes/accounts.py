@@ -1,10 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session
 
 from personal_finance_api.database import get_db
 from personal_finance_api.dependencies import get_current_user
 from personal_finance_api.models import Account, User
-from personal_finance_api.schemas.account import AccountCreate, AccountResponse
+from personal_finance_api.schemas.account import AccountCreate, AccountResponse, AccountUpdate
 
 router = APIRouter()
 
@@ -57,5 +57,49 @@ def get_account(
     )
 
     return db_account
+
+
+@router.patch("/{account_id}", response_model=AccountResponse)
+def update_account(
+    account_id: int,
+    account_update: AccountUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    db_account = db.query(Account).filter(
+        Account.id == account_id,
+        Account.user_id == current_user.id
+    ).first()
+
+    if db_account is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Account not found"
+        )
+
+    update_data = account_update.model_dump(exclude_unset=True)
+
+    if not update_data:
+        raise HTTPException(
+            status_code=400,
+            detail="No fields provided for update"
+        )
+
+    if any(value is None for value in update_data.values()):
+        raise HTTPException(
+            status_code=422,
+            detail="Fields cannot be null"
+        )
+
+    for key, value in update_data.items():
+        setattr(db_account, key, value)
+
+    db.commit()
+    db.refresh(db_account)
+
+    return db_account
+
+
+
 
 
