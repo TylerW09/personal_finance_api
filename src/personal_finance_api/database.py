@@ -5,7 +5,7 @@ from sqlalchemy.orm import sessionmaker, declarative_base
 
 
 
-load_dotenv()
+load_dotenv(override=True)
 
 
 connection_string = (

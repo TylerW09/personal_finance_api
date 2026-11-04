@@ -6,7 +6,7 @@ import personal_finance_api.models
 import os
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(override=True)
 
 
 # this is the Alembic Config object, which provides
