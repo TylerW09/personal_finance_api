@@ -25,6 +25,12 @@ def create_transaction(
         )
 
     db_transaction = Transaction(**transaction.model_dump())
+    
+    if transaction.transaction_type == "income":
+        account.balance += transaction.amount
+    else:
+        account.balance -= transaction.amount
+
 
     db.add(db_transaction)
     db.commit()
@@ -98,8 +104,20 @@ def update_transaction(
                 detail=f"Field '{key}' cannot be None"
             )
 
+    account = transaction.account
+
+    if transaction.transaction_type == "income":
+        account.balance -= transaction.amount
+    else:
+        account.balance += transaction.amount
+
     for key, value in update_data.items():
         setattr(transaction, key, value)
+
+    if transaction.transaction_type == "income":
+        account.balance += transaction.amount
+    else:
+        account.balance -= transaction.amount
 
     db.commit()
     db.refresh(transaction)
@@ -123,6 +141,13 @@ def delete_transaction(
             status_code=404,
             detail="Transaction not found"
         )
+
+    account = transaction.account
+
+    if transaction.transaction_type == "income":
+        account.balance -= transaction.amount
+    else:
+        account.balance += transaction.amount
 
     db.delete(transaction)
     db.commit()

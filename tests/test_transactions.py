@@ -718,3 +718,299 @@ def test_delete_transaction_unauthenticated(client):
     response = client.delete("/transactions/1")
 
     assert response.status_code == 401
+
+
+def test_create_income_updates_account_balance(
+    client, authenticated_user, test_account
+):
+    token = authenticated_user["token"]
+    account_id = test_account["id"]
+
+    response = client.post(
+        "/transactions/",
+        json={
+            "account_id": account_id,
+            "amount": "250.00",
+            "transaction_type": "income",
+            "description": "Salary",
+            "category": "Income",
+            "transaction_date": "2026-11-07"
+        },
+        headers={"Authorization": f"Bearer {token}"}
+    )
+
+    assert response.status_code == 201
+
+    account_response = client.get(
+        f"/accounts/{account_id}",
+        headers={"Authorization": f"Bearer {token}"}
+    )
+
+    assert account_response.status_code == 200
+    assert account_response.json()["balance"] == "1250.00"
+
+
+def test_create_expense_updates_account_balance(
+    client, authenticated_user, test_account
+):
+    token = authenticated_user["token"]
+    account_id = test_account["id"]
+
+    response = client.post(
+        "/transactions/",
+        json={
+            "account_id": account_id,
+            "amount": "150.00",
+            "transaction_type": "expense",
+            "description": "Groceries",
+            "category": "Food",
+            "transaction_date": "2026-11-07"
+        },
+        headers={"Authorization": f"Bearer {token}"}
+    )
+
+    assert response.status_code == 201
+
+    account_response = client.get(
+        f"/accounts/{account_id}",
+        headers={"Authorization": f"Bearer {token}"}
+    )
+
+    assert account_response.status_code == 200
+    assert account_response.json()["balance"] == "850.00"
+
+
+def test_update_transaction_amount_updates_balance(
+    client, authenticated_user, test_account
+):
+    token = authenticated_user["token"]
+    account_id = test_account["id"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    create_response = client.post(
+        "/transactions/",
+        json={
+            "account_id": account_id,
+            "amount": "100.00",
+            "transaction_type": "expense",
+            "description": "Groceries",
+            "category": "Food",
+            "transaction_date": "2026-11-07"
+        },
+        headers=headers
+    )
+
+    assert create_response.status_code == 201
+    transaction_id = create_response.json()["id"]
+
+    response = client.patch(
+        f"/transactions/{transaction_id}",
+        json={"amount": "150.00"},
+        headers=headers
+    )
+
+    assert response.status_code == 200
+
+    account_response = client.get(
+        f"/accounts/{account_id}",
+        headers=headers
+    )
+
+    assert account_response.json()["balance"] == "850.00"
+
+
+def test_update_transaction_type_expense_to_income(
+    client, authenticated_user, test_account
+):
+    token = authenticated_user["token"]
+    account_id = test_account["id"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    create_response = client.post(
+        "/transactions/",
+        json={
+            "account_id": account_id,
+            "amount": "100.00",
+            "transaction_type": "expense",
+            "description": "Purchase",
+            "category": "Shopping",
+            "transaction_date": "2026-11-07"
+        },
+        headers=headers
+    )
+
+    assert create_response.status_code == 201
+    transaction_id = create_response.json()["id"]
+
+    response = client.patch(
+        f"/transactions/{transaction_id}",
+        json={"transaction_type": "income"},
+        headers=headers
+    )
+
+    assert response.status_code == 200
+
+    account_response = client.get(
+        f"/accounts/{account_id}",
+        headers=headers
+    )
+
+    assert account_response.json()["balance"] == "1100.00"
+
+
+def test_update_transaction_type_income_to_expense(
+    client, authenticated_user, test_account
+):
+    token = authenticated_user["token"]
+    account_id = test_account["id"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    create_response = client.post(
+        "/transactions/",
+        json={
+            "account_id": account_id,
+            "amount": "100.00",
+            "transaction_type": "income",
+            "description": "Salary",
+            "category": "Income",
+            "transaction_date": "2026-11-07"
+        },
+        headers=headers
+    )
+
+    assert create_response.status_code == 201
+    transaction_id = create_response.json()["id"]
+
+    response = client.patch(
+        f"/transactions/{transaction_id}",
+        json={"transaction_type": "expense"},
+        headers=headers
+    )
+
+    assert response.status_code == 200
+
+    account_response = client.get(
+        f"/accounts/{account_id}",
+        headers=headers
+    )
+
+    assert account_response.json()["balance"] == "900.00"
+
+
+def test_update_transaction_amount_and_type_updates_balance(
+    client, authenticated_user, test_account
+):
+    token = authenticated_user["token"]
+    account_id = test_account["id"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    create_response = client.post(
+        "/transactions/",
+        json={
+            "account_id": account_id,
+            "amount": "100.00",
+            "transaction_type": "expense",
+            "description": "Purchase",
+            "category": "Shopping",
+            "transaction_date": "2026-11-07"
+        },
+        headers=headers
+    )
+
+    assert create_response.status_code == 201
+    transaction_id = create_response.json()["id"]
+
+    response = client.patch(
+        f"/transactions/{transaction_id}",
+        json={
+            "amount": "200.00",
+            "transaction_type": "income"
+        },
+        headers=headers
+    )
+
+    assert response.status_code == 200
+
+    account_response = client.get(
+        f"/accounts/{account_id}",
+        headers=headers
+    )
+
+    assert account_response.json()["balance"] == "1200.00"
+
+
+def test_delete_income_transaction_updates_balance(
+    client, authenticated_user, test_account
+):
+    token = authenticated_user["token"]
+    account_id = test_account["id"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    create_response = client.post(
+        "/transactions/",
+        json={
+            "account_id": account_id,
+            "amount": "200.00",
+            "transaction_type": "income",
+            "description": "Salary",
+            "category": "Income",
+            "transaction_date": "2026-11-07"
+        },
+        headers=headers
+    )
+
+    assert create_response.status_code == 201
+    transaction_id = create_response.json()["id"]
+
+    response = client.delete(
+        f"/transactions/{transaction_id}",
+        headers=headers
+    )
+
+    assert response.status_code == 204
+
+    account_response = client.get(
+        f"/accounts/{account_id}",
+        headers=headers
+    )
+
+    assert account_response.json()["balance"] == "1000.00"
+
+
+# Test Delete a $200 expense transaction from a $1,000 account → expected balance: $1,000.
+def test_delete_expense_transaction_updates_balance(
+    client, authenticated_user, test_account
+):
+    token = authenticated_user["token"]
+    account_id = test_account["id"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    create_response = client.post(
+        "/transactions/",
+        json={
+            "account_id": account_id,
+            "amount": "200.00",
+            "transaction_type": "expense",
+            "description": "Purchase",
+            "category": "Shopping",
+            "transaction_date": "2026-11-07"
+        },
+        headers=headers
+    )
+
+    assert create_response.status_code == 201
+    transaction_id = create_response.json()["id"]
+
+    response = client.delete(
+        f"/transactions/{transaction_id}",
+        headers=headers
+    )
+
+    assert response.status_code == 204
+
+    account_response = client.get(
+        f"/accounts/{account_id}",
+        headers=headers
+    )
+
+    assert account_response.json()["balance"] == "1000.00"
