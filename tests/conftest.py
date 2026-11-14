@@ -3,20 +3,15 @@ import os
 import pytest
 from dotenv import load_dotenv
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from personal_finance_api.database import get_db
-from personal_finance_api.main import app
-
+# Set test mode before importing the application so its default database engine
+# is also bound to TEST_DATABASE_URL.
 load_dotenv()
+os.environ["APP_ENV"] = "test"
 
-TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
-
-if not TEST_DATABASE_URL:
-    raise ValueError("TEST_DATABASE_URL is not configured")
-
-engine = create_engine(TEST_DATABASE_URL)
+from personal_finance_api.database import engine, get_db
+from personal_finance_api.main import app
 
 TestingSessionLocal = sessionmaker(
     autocommit=False,

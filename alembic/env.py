@@ -1,13 +1,10 @@
 from logging.config import fileConfig
-from alembic import context
-from personal_finance_api.database import Base
+
 from sqlalchemy import create_engine
-import personal_finance_api.models
-import os
-from dotenv import load_dotenv
 
-load_dotenv(override=True)
-
+import personal_finance_api.models  # noqa: F401
+from alembic import context
+from personal_finance_api.database import DATABASE_URL, Base
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -42,9 +39,8 @@ def run_migrations_offline() -> None:
     script output.
 
     """
-    url = config.get_main_option('sqlalchemy.url')
     context.configure(
-        url=url,
+        url=DATABASE_URL,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -59,23 +55,7 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     """Run migrations in online mode."""
 
-    alembic_env = os.getenv("ALEMBIC_ENV")
-
-    if alembic_env == "development":
-        database_url = os.getenv("DATABASE_URL")
-    elif alembic_env == "test":
-        database_url = os.getenv("TEST_DATABASE_URL")
-    else:
-        raise ValueError(
-            "ALEMBIC_ENV must be either 'development' or 'test'."
-        )
-
-    if not database_url:
-        raise ValueError(
-            f"Database URL is not configured for {alembic_env}."
-        )
-
-    connectable = create_engine(database_url)
+    connectable = create_engine(DATABASE_URL)
 
     try:
         with connectable.connect() as connection:
