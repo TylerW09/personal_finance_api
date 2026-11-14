@@ -87,6 +87,12 @@ class AccountLedgerEntry(Base):
         ),
         Index("ix_account_ledger_entries_account_id", "account_id"),
         Index(
+            "ix_account_ledger_entries_transaction_id",
+            "transaction_id",
+            "id",
+            postgresql_where=text("entry_type = 'transaction'"),
+        ),
+        Index(
             "uq_account_ledger_entries_opening_account",
             "account_id",
             unique=True,

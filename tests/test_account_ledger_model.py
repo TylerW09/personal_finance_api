@@ -28,6 +28,7 @@ def test_account_ledger_model_declares_integrity_constraints():
     } <= constraint_names
     assert {
         "ix_account_ledger_entries_account_id",
+        "ix_account_ledger_entries_transaction_id",
         "uq_account_ledger_entries_opening_account",
         "uq_account_ledger_entries_migration_account",
     } <= index_names

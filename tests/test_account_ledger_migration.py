@@ -52,6 +52,32 @@ ARCHIVE_MIGRATION_SPEC = importlib.util.spec_from_file_location(
 assert ARCHIVE_MIGRATION_SPEC and ARCHIVE_MIGRATION_SPEC.loader
 archive_migration = importlib.util.module_from_spec(ARCHIVE_MIGRATION_SPEC)
 ARCHIVE_MIGRATION_SPEC.loader.exec_module(archive_migration)
+INTEGRITY_MIGRATION_PATH = (
+    Path(__file__).parents[1]
+    / "alembic"
+    / "versions"
+    / "b7c7d92e1a04_enforce_ledger_integrity.py"
+)
+INTEGRITY_MIGRATION_SPEC = importlib.util.spec_from_file_location(
+    "account_ledger_integrity_migration", INTEGRITY_MIGRATION_PATH
+)
+assert INTEGRITY_MIGRATION_SPEC and INTEGRITY_MIGRATION_SPEC.loader
+integrity_migration = importlib.util.module_from_spec(INTEGRITY_MIGRATION_SPEC)
+INTEGRITY_MIGRATION_SPEC.loader.exec_module(integrity_migration)
+INITIAL_BALANCE_MIGRATION_PATH = (
+    Path(__file__).parents[1]
+    / "alembic"
+    / "versions"
+    / "c84f31a7d209_require_zero_account_insert_balance.py"
+)
+INITIAL_BALANCE_MIGRATION_SPEC = importlib.util.spec_from_file_location(
+    "account_initial_balance_migration", INITIAL_BALANCE_MIGRATION_PATH
+)
+assert INITIAL_BALANCE_MIGRATION_SPEC and INITIAL_BALANCE_MIGRATION_SPEC.loader
+initial_balance_migration = importlib.util.module_from_spec(
+    INITIAL_BALANCE_MIGRATION_SPEC
+)
+INITIAL_BALANCE_MIGRATION_SPEC.loader.exec_module(initial_balance_migration)
 
 
 @pytest.fixture
@@ -74,6 +100,8 @@ def migrated_legacy_schema():
             ledger_migration.upgrade()
             transaction_migration.upgrade()
             archive_migration.upgrade()
+            integrity_migration.upgrade()
+            initial_balance_migration.upgrade()
 
         yield connection
     finally:
@@ -212,7 +240,15 @@ def test_reconciliation_finds_discrepancies_including_archived_accounts(ledger_a
 
     archive_response = client.delete("/accounts/12", headers=headers)
     assert archive_response.status_code == 204
-    db.execute(text("UPDATE accounts SET balance = balance + 1 WHERE id = 12"))
+    db.execute(
+        text("ALTER TABLE accounts DISABLE TRIGGER account_balance_ledger_guard")
+    )
+    try:
+        db.execute(text("UPDATE accounts SET balance = balance + 1 WHERE id = 12"))
+    finally:
+        db.execute(
+            text("ALTER TABLE accounts ENABLE TRIGGER account_balance_ledger_guard")
+        )
 
     response = client.get("/accounts/reconciliation", headers=headers)
 
@@ -226,6 +262,61 @@ def test_reconciliation_finds_discrepancies_including_archived_accounts(ledger_a
             "difference": "-1.00",
         }
     ]
+
+
+def test_reconciliation_is_owner_scoped_and_does_not_mutate_state(ledger_api):
+    client, db, headers = ledger_api
+    db.execute(
+        text(
+            "INSERT INTO users (id, email, hashed_password, first_name, last_name) "
+            "VALUES (2, 'other-ledger-user@example.test', 'hash', 'Other', 'User')"
+        )
+    )
+    other_user_id = db.execute(
+        text("SELECT id FROM users WHERE email = 'other-ledger-user@example.test'")
+    ).scalar_one()
+    db.execute(
+        text(
+            "INSERT INTO accounts (id, user_id, account_name, account_type, balance) "
+            "VALUES (13, :user_id, 'Other account', 'checking', 0)"
+        ),
+        {"user_id": other_user_id},
+    )
+    other_account_id = db.execute(
+        text("SELECT id FROM accounts WHERE user_id = :user_id"),
+        {"user_id": other_user_id},
+    ).scalar_one()
+
+    db.execute(
+        text("ALTER TABLE accounts DISABLE TRIGGER account_balance_ledger_guard")
+    )
+    try:
+        db.execute(
+            text("UPDATE accounts SET balance = 1 WHERE id = :account_id"),
+            {"account_id": other_account_id},
+        )
+    finally:
+        db.execute(
+            text("ALTER TABLE accounts ENABLE TRIGGER account_balance_ledger_guard")
+        )
+
+    before_accounts = db.execute(
+        text("SELECT id, balance FROM accounts ORDER BY id")
+    ).all()
+    before_entries = db.execute(
+        text("SELECT id, account_id, signed_amount FROM account_ledger_entries ORDER BY id")
+    ).all()
+
+    response = client.get("/accounts/reconciliation", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == []
+    assert db.execute(
+        text("SELECT id, balance FROM accounts ORDER BY id")
+    ).all() == before_accounts
+    assert db.execute(
+        text("SELECT id, account_id, signed_amount FROM account_ledger_entries ORDER BY id")
+    ).all() == before_entries
 
 
 def test_balance_patch_posts_signed_adjustment_and_metadata_only_posts_none(ledger_api):
@@ -735,6 +826,18 @@ def test_database_enforces_reversal_rules_and_ledger_immutability(
             "original_id": original_id,
         },
     ).scalar_one()
+    connection.execute(
+        text(
+            "INSERT INTO account_ledger_entries "
+            "(account_id, entry_type, signed_amount, transaction_id) "
+            "VALUES (:account_id, 'transaction', :signed_amount, :transaction_id)"
+        ),
+        {
+            "account_id": account_id,
+            "signed_amount": signed_amount,
+            "transaction_id": transaction_id,
+        },
+    )
 
     account_balance = connection.execute(
         text("SELECT balance FROM accounts WHERE id = :account_id"),
@@ -820,6 +923,75 @@ def test_database_enforces_reversal_rules_and_ledger_immutability(
         "TRUNCATE account_ledger_entries",
         {},
     )
+
+
+def test_database_guards_cached_balance_and_archived_account_postings(
+    migrated_legacy_schema,
+):
+    connection = migrated_legacy_schema
+    _assert_rejected(
+        connection,
+        "UPDATE accounts SET balance = balance + 1 WHERE id = 10",
+        {},
+    )
+    _assert_rejected(
+        connection,
+        "INSERT INTO accounts "
+        "(id, user_id, account_name, account_type, balance, currency) "
+        "VALUES (14, 1, 'Unledgered account', 'checking', 5, 'USD')",
+        {},
+    )
+
+    connection.execute(text("UPDATE accounts SET archived_at = now() WHERE id = 10"))
+    _assert_rejected(
+        connection,
+        "INSERT INTO account_ledger_entries "
+        "(account_id, entry_type, signed_amount, description) "
+        "VALUES (10, 'balance_adjustment', 1, 'Must be rejected')",
+        {},
+    )
+
+
+def test_database_guards_duplicate_active_transaction_postings(
+    migrated_legacy_schema,
+):
+    _assert_rejected(
+        migrated_legacy_schema,
+        "INSERT INTO account_ledger_entries "
+        "(account_id, entry_type, signed_amount, transaction_id) "
+        "VALUES (10, 'transaction', 500, 20)",
+        {},
+    )
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE transactions SET amount = 501 WHERE id = 20",
+        "UPDATE transactions SET voided_at = now() WHERE id = 20",
+        (
+            "INSERT INTO transactions "
+            "(account_id, amount, transaction_type, description, category, transaction_date) "
+            "VALUES (10, 10, 'income', 'No posting', 'test', '2026-01-04')"
+        ),
+    ],
+)
+def test_database_requires_matching_active_posting_at_commit(
+    migrated_legacy_schema, statement
+):
+    connection = migrated_legacy_schema
+    savepoint = connection.begin_nested()
+    try:
+        connection.execute(text(statement))
+        with pytest.raises(DBAPIError, match="Active transaction|Voided transactions"):
+            connection.execute(
+                text(
+                    "SET CONSTRAINTS transaction_ledger_consistency, "
+                    "ledger_transaction_consistency IMMEDIATE"
+                )
+            )
+    finally:
+        savepoint.rollback()
 
 
 def test_downgrade_refuses_to_destroy_populated_ledger(migrated_legacy_schema):
