@@ -1,73 +1,198 @@
-from fastapi import APIRouter, HTTPException, Depends
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
-from ..database import get_db
-from ..dependencies import get_current_user
-from ..models import Transaction, Account, User
-from ..schemas.transaction import TransactionCreate, TransactionUpdate, TransactionResponse
+
+from personal_finance_api.database import get_db
+from personal_finance_api.dependencies import get_current_user
+from personal_finance_api.models import (
+    Account,
+    AccountLedgerEntry,
+    Transaction,
+    User,
+)
+from personal_finance_api.schemas.transaction import (
+    TransactionCreate,
+    TransactionResponse,
+    TransactionUpdate,
+)
+from personal_finance_api.services.ledger import post_account_entry
 
 router = APIRouter()
+
+
+def _signed_transaction_amount(amount: Decimal, transaction_type: str) -> Decimal:
+    return amount if transaction_type == "income" else -amount
+
+
+def _find_current_transaction_entry(
+    db: Session, transaction_id: int
+) -> AccountLedgerEntry:
+    reversed_entry_ids = select(AccountLedgerEntry.reverses_entry_id).where(
+        AccountLedgerEntry.entry_type == "reversal"
+    )
+    entry = (
+        db.query(AccountLedgerEntry)
+        .filter(
+            AccountLedgerEntry.transaction_id == transaction_id,
+            AccountLedgerEntry.entry_type == "transaction",
+            ~AccountLedgerEntry.id.in_(reversed_entry_ids),
+        )
+        .order_by(AccountLedgerEntry.id.desc())
+        .first()
+    )
+    if entry is None:
+        raise RuntimeError("Transaction has no unreversed ledger posting")
+    return entry
+
+
+def _reverse_transaction_entry(
+    db: Session,
+    *,
+    transaction: Transaction,
+    user_id: int,
+) -> None:
+    current_entry = _find_current_transaction_entry(db, transaction.id)
+    post_account_entry(
+        db,
+        account_id=transaction.account_id,
+        entry_type="reversal",
+        signed_amount=-current_entry.signed_amount,
+        created_by_user_id=user_id,
+        description="Transaction correction reversal",
+        transaction_id=transaction.id,
+        reverses_entry_id=current_entry.id,
+    )
+
+
+def _locked_owned_transaction(
+    db: Session,
+    *,
+    transaction_id: int,
+    user_id: int,
+) -> Transaction:
+    # This first lookup discovers the account only; it does not lock the
+    # transaction. All financial mutations lock the account before the row.
+    account_id = (
+        db.query(Transaction.account_id)
+        .join(Account, Account.id == Transaction.account_id)
+        .filter(
+            Transaction.id == transaction_id,
+            Transaction.voided_at.is_(None),
+            Account.user_id == user_id,
+        )
+        .scalar()
+    )
+    if account_id is None:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+
+    account = (
+        db.query(Account)
+        .filter(Account.id == account_id, Account.user_id == user_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if account is None:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+
+    # Re-read after obtaining the account lock. FOR UPDATE serializes edits to
+    # this transaction, and the active-row predicate prevents duplicate voids.
+    transaction = (
+        db.query(Transaction)
+        .filter(
+            Transaction.id == transaction_id,
+            Transaction.account_id == account.id,
+            Transaction.voided_at.is_(None),
+        )
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if transaction is None:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    return transaction
+
 
 @router.post("/", response_model=TransactionResponse, status_code=201)
 def create_transaction(
     transaction: TransactionCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    account = db.query(Account).filter(
-        Account.id == transaction.account_id,
-        Account.user_id == current_user.id
-    ).first()
-
-    if not account:
-        raise HTTPException(
-            status_code=404,
-            detail="Account not found"
+    account = (
+        db.query(Account)
+        .filter(
+            Account.id == transaction.account_id,
+            Account.user_id == current_user.id,
         )
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if account is None:
+        raise HTTPException(status_code=404, detail="Account not found")
 
     db_transaction = Transaction(**transaction.model_dump())
-    
-    if transaction.transaction_type == "income":
-        account.balance += transaction.amount
-    else:
-        account.balance -= transaction.amount
+    try:
+        db.add(db_transaction)
+        db.flush()
+        post_account_entry(
+            db,
+            account_id=account.id,
+            entry_type="transaction",
+            signed_amount=_signed_transaction_amount(
+                transaction.amount, transaction.transaction_type
+            ),
+            created_by_user_id=current_user.id,
+            description="Transaction posting",
+            transaction_id=db_transaction.id,
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
-
-    db.add(db_transaction)
-    db.commit()
     db.refresh(db_transaction)
-
     return db_transaction
 
 
 @router.get("/", response_model=list[TransactionResponse])
 def get_transactions(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    transactions = db.query(Transaction).join(Account).filter(
-        Account.user_id == current_user.id
-    ).all()
-
-    return transactions
+    return (
+        db.query(Transaction)
+        .join(Account)
+        .filter(
+            Account.user_id == current_user.id,
+            Transaction.voided_at.is_(None),
+        )
+        .all()
+    )
 
 
 @router.get("/{transaction_id}", response_model=TransactionResponse)
 def get_transaction(
     transaction_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    transaction = db.query(Transaction).join(Account).filter(
-        Transaction.id == transaction_id,
-        Account.user_id == current_user.id
-    ).first()
-
-    if not transaction:
-        raise HTTPException(
-            status_code=404,
-            detail="Transaction not found"
+    transaction = (
+        db.query(Transaction)
+        .join(Account)
+        .filter(
+            Transaction.id == transaction_id,
+            Transaction.voided_at.is_(None),
+            Account.user_id == current_user.id,
         )
-
+        .first()
+    )
+    if transaction is None:
+        raise HTTPException(status_code=404, detail="Transaction not found")
     return transaction
 
 
@@ -76,52 +201,61 @@ def update_transaction(
     transaction_id: int,
     transaction_update: TransactionUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    transaction = db.query(Transaction).join(Account).filter(
-        Transaction.id == transaction_id,
-        Account.user_id == current_user.id
-    ).first()
-
-    if not transaction:
-        raise HTTPException(
-            status_code=404,
-            detail="Transaction not found"
-        )
-
     update_data = transaction_update.model_dump(exclude_unset=True)
-
     if not update_data:
-        raise HTTPException(
-            status_code=400,
-            detail="No fields to update"
-        )
-
+        raise HTTPException(status_code=400, detail="No fields to update")
     for key, value in update_data.items():
         if value is None:
             raise HTTPException(
                 status_code=422,
-                detail=f"Field '{key}' cannot be None"
+                detail=f"Field '{key}' cannot be None",
             )
 
-    account = transaction.account
+    transaction = _locked_owned_transaction(
+        db,
+        transaction_id=transaction_id,
+        user_id=current_user.id,
+    )
+    old_financial_state = (transaction.amount, transaction.transaction_type)
+    requested_financial_state = (
+        update_data.get("amount", transaction.amount),
+        update_data.get("transaction_type", transaction.transaction_type),
+    )
+    financial_state_changed = requested_financial_state != old_financial_state
 
-    if transaction.transaction_type == "income":
-        account.balance -= transaction.amount
-    else:
-        account.balance += transaction.amount
+    try:
+        if financial_state_changed:
+            _reverse_transaction_entry(
+                db,
+                transaction=transaction,
+                user_id=current_user.id,
+            )
 
-    for key, value in update_data.items():
-        setattr(transaction, key, value)
+        for key, value in update_data.items():
+            setattr(transaction, key, value)
+        db.flush()
 
-    if transaction.transaction_type == "income":
-        account.balance += transaction.amount
-    else:
-        account.balance -= transaction.amount
+        if financial_state_changed:
+            post_account_entry(
+                db,
+                account_id=transaction.account_id,
+                entry_type="transaction",
+                signed_amount=_signed_transaction_amount(
+                    transaction.amount, transaction.transaction_type
+                ),
+                created_by_user_id=current_user.id,
+                description="Updated transaction posting",
+                transaction_id=transaction.id,
+            )
 
-    db.commit()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
     db.refresh(transaction)
-
     return transaction
 
 
@@ -129,25 +263,24 @@ def update_transaction(
 def delete_transaction(
     transaction_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    transaction = db.query(Transaction).join(Account).filter(
-        Transaction.id == transaction_id,
-        Account.user_id == current_user.id
-    ).first()
+    transaction = _locked_owned_transaction(
+        db,
+        transaction_id=transaction_id,
+        user_id=current_user.id,
+    )
 
-    if not transaction:
-        raise HTTPException(
-            status_code=404,
-            detail="Transaction not found"
+    try:
+        _reverse_transaction_entry(
+            db,
+            transaction=transaction,
+            user_id=current_user.id,
         )
+        transaction.voided_at = datetime.now(UTC)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
-    account = transaction.account
-
-    if transaction.transaction_type == "income":
-        account.balance -= transaction.amount
-    else:
-        account.balance += transaction.amount
-
-    db.delete(transaction)
-    db.commit()
+    return Response(status_code=204)

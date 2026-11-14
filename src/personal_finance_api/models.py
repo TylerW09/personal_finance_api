@@ -63,6 +63,7 @@ class Transaction(Base):
     category = Column(String, nullable=False)
     transaction_date = Column(Date, nullable=False)
     created_at = Column(DateTime, nullable=False, server_default=func.now())
+    voided_at = Column(DateTime(timezone=True), nullable=True)
 
     account = relationship("Account", back_populates="transactions")
 

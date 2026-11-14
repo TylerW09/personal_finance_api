@@ -31,3 +31,9 @@ def test_account_ledger_model_declares_integrity_constraints():
         "uq_account_ledger_entries_opening_account",
         "uq_account_ledger_entries_migration_account",
     } <= index_names
+
+
+def test_transaction_model_declares_nullable_void_timestamp():
+    from personal_finance_api.models import Transaction
+
+    assert Transaction.__table__.c.voided_at.nullable

@@ -23,6 +23,8 @@ def post_account_entry(
     signed_amount: Decimal,
     created_by_user_id: int,
     description: str,
+    transaction_id: int | None = None,
+    reverses_entry_id: int | None = None,
 ) -> AccountLedgerEntry:
     """Add a ledger posting and flush it without committing the transaction."""
     entry = AccountLedgerEntry(
@@ -31,6 +33,8 @@ def post_account_entry(
         signed_amount=signed_amount,
         created_by_user_id=created_by_user_id,
         description=description,
+        transaction_id=transaction_id,
+        reverses_entry_id=reverses_entry_id,
     )
     db.add(entry)
     db.flush()

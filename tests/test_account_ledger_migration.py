@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from personal_finance_api.database import engine, get_db
 from personal_finance_api.main import app
-from personal_finance_api.models import Account, AccountLedgerEntry
+from personal_finance_api.models import Account, AccountLedgerEntry, Transaction
 from personal_finance_api.security import create_access_token
 
 MIGRATION_PATH = (
@@ -28,6 +28,18 @@ MIGRATION_SPEC = importlib.util.spec_from_file_location(
 assert MIGRATION_SPEC and MIGRATION_SPEC.loader
 ledger_migration = importlib.util.module_from_spec(MIGRATION_SPEC)
 MIGRATION_SPEC.loader.exec_module(ledger_migration)
+TRANSACTION_MIGRATION_PATH = (
+    Path(__file__).parents[1]
+    / "alembic"
+    / "versions"
+    / "3ad4bc72e8f1_add_transaction_voided_at.py"
+)
+TRANSACTION_MIGRATION_SPEC = importlib.util.spec_from_file_location(
+    "transaction_voided_at_migration", TRANSACTION_MIGRATION_PATH
+)
+assert TRANSACTION_MIGRATION_SPEC and TRANSACTION_MIGRATION_SPEC.loader
+transaction_migration = importlib.util.module_from_spec(TRANSACTION_MIGRATION_SPEC)
+TRANSACTION_MIGRATION_SPEC.loader.exec_module(transaction_migration)
 
 
 @pytest.fixture
@@ -48,6 +60,7 @@ def migrated_legacy_schema():
         context = MigrationContext.configure(connection)
         with Operations.context(context):
             ledger_migration.upgrade()
+            transaction_migration.upgrade()
 
         yield connection
     finally:
@@ -243,6 +256,261 @@ def test_balance_patch_commit_failure_rolls_back_metadata_and_ledger(ledger_api)
     assert db.query(AccountLedgerEntry).filter_by(account_id=10).count() == original_count
 
 
+def test_transaction_creation_posts_to_ledger_and_updates_cached_balance(ledger_api):
+    client, db, headers = ledger_api
+    response = client.post(
+        "/transactions/",
+        json={
+            "account_id": 10,
+            "amount": "75.00",
+            "transaction_type": "income",
+            "description": "Interest",
+            "category": "income",
+            "transaction_date": "2026-02-01",
+        },
+        headers=headers,
+    )
+
+    assert response.status_code == 201
+    transaction_id = response.json()["id"]
+    account = db.query(Account).filter_by(id=10).one()
+    assert account.balance == Decimal("1325.00")
+    posting = (
+        db.query(AccountLedgerEntry)
+        .filter_by(transaction_id=transaction_id, entry_type="transaction")
+        .one()
+    )
+    assert posting.signed_amount == Decimal("75.00")
+    assert posting.created_by_user_id == 1
+
+
+def test_transaction_creation_commit_failure_rolls_back_transaction_ledger_and_balance(
+    ledger_api,
+):
+    client, db, headers = ledger_api
+    before_balance = db.query(Account).filter_by(id=10).one().balance
+    before_transactions = db.query(Transaction).count()
+    before_entries = db.query(AccountLedgerEntry).filter_by(account_id=10).count()
+
+    def fail_commit(_session):
+        raise RuntimeError("simulated commit failure")
+
+    event.listen(db, "before_commit", fail_commit)
+    try:
+        response = client.post(
+            "/transactions/",
+            json={
+                "account_id": 10,
+                "amount": "90.00",
+                "transaction_type": "income",
+                "description": "Should roll back",
+                "category": "income",
+                "transaction_date": "2026-02-05",
+            },
+            headers=headers,
+        )
+    finally:
+        event.remove(db, "before_commit", fail_commit)
+
+    assert response.status_code == 500
+    db.expire_all()
+    assert db.query(Transaction).count() == before_transactions
+    assert db.query(AccountLedgerEntry).filter_by(account_id=10).count() == before_entries
+    assert db.query(Account).filter_by(id=10).one().balance == before_balance
+
+
+def test_transaction_update_reverses_prior_effect_and_nonfinancial_edit_is_ledger_neutral(
+    ledger_api,
+):
+    client, db, headers = ledger_api
+    create_response = client.post(
+        "/transactions/",
+        json={
+            "account_id": 10,
+            "amount": "100.00",
+            "transaction_type": "expense",
+            "description": "Initial purchase",
+            "category": "shopping",
+            "transaction_date": "2026-02-02",
+        },
+        headers=headers,
+    )
+    transaction_id = create_response.json()["id"]
+    before_update_count = db.query(AccountLedgerEntry).filter_by(account_id=10).count()
+
+    update_response = client.patch(
+        f"/transactions/{transaction_id}",
+        json={"amount": "60.00"},
+        headers=headers,
+    )
+    assert update_response.status_code == 200
+    assert update_response.json()["amount"] == "60.00"
+    assert db.query(Account).filter_by(id=10).one().balance == Decimal("1190.00")
+
+    transaction_entries = (
+        db.query(AccountLedgerEntry)
+        .filter_by(transaction_id=transaction_id)
+        .order_by(AccountLedgerEntry.id)
+        .all()
+    )
+    assert [entry.entry_type for entry in transaction_entries] == [
+        "transaction",
+        "reversal",
+        "transaction",
+    ]
+    assert [entry.signed_amount for entry in transaction_entries] == [
+        Decimal("-100.00"),
+        Decimal("100.00"),
+        Decimal("-60.00"),
+    ]
+    assert transaction_entries[1].reverses_entry_id == transaction_entries[0].id
+    assert transaction_entries[1].created_by_user_id == 1
+    assert transaction_entries[2].created_by_user_id == 1
+
+    nonfinancial_response = client.patch(
+        f"/transactions/{transaction_id}",
+        json={"description": "Corrected description", "amount": "60.00"},
+        headers=headers,
+    )
+    assert nonfinancial_response.status_code == 200
+    assert nonfinancial_response.json()["description"] == "Corrected description"
+    assert (
+        db.query(AccountLedgerEntry).filter_by(account_id=10).count()
+        == before_update_count + 2
+    )
+
+
+def test_transaction_type_change_reverses_expense_and_posts_income(ledger_api):
+    client, db, headers = ledger_api
+    create_response = client.post(
+        "/transactions/",
+        json={
+            "account_id": 10,
+            "amount": "100.00",
+            "transaction_type": "expense",
+            "description": "Type correction",
+            "category": "general",
+            "transaction_date": "2026-02-06",
+        },
+        headers=headers,
+    )
+    transaction_id = create_response.json()["id"]
+    assert db.query(Account).filter_by(id=10).one().balance == Decimal("1150.00")
+
+    update_response = client.patch(
+        f"/transactions/{transaction_id}",
+        json={"amount": "60.00", "transaction_type": "income"},
+        headers=headers,
+    )
+
+    assert update_response.status_code == 200
+    assert update_response.json()["transaction_type"] == "income"
+    assert update_response.json()["amount"] == "60.00"
+    assert db.query(Account).filter_by(id=10).one().balance == Decimal("1310.00")
+
+    entries = (
+        db.query(AccountLedgerEntry)
+        .filter_by(transaction_id=transaction_id)
+        .order_by(AccountLedgerEntry.id)
+        .all()
+    )
+    assert [entry.entry_type for entry in entries] == [
+        "transaction",
+        "reversal",
+        "transaction",
+    ]
+    assert [entry.signed_amount for entry in entries] == [
+        Decimal("-100.00"),
+        Decimal("100.00"),
+        Decimal("60.00"),
+    ]
+    assert entries[1].reverses_entry_id == entries[0].id
+
+
+def test_transaction_delete_voids_preserves_history_and_prevents_duplicate_effects(
+    ledger_api,
+):
+    client, db, headers = ledger_api
+    create_response = client.post(
+        "/transactions/",
+        json={
+            "account_id": 10,
+            "amount": "40.00",
+            "transaction_type": "expense",
+            "description": "Voided purchase",
+            "category": "shopping",
+            "transaction_date": "2026-02-03",
+        },
+        headers=headers,
+    )
+    transaction_id = create_response.json()["id"]
+    balance_after_create = db.query(Account).filter_by(id=10).one().balance
+
+    delete_response = client.delete(f"/transactions/{transaction_id}", headers=headers)
+    assert delete_response.status_code == 204
+    assert db.query(Account).filter_by(id=10).one().balance == balance_after_create + 40
+
+    stored_transaction = db.query(Transaction).filter_by(id=transaction_id).one()
+    assert stored_transaction.voided_at is not None
+    entries_after_void = (
+        db.query(AccountLedgerEntry).filter_by(transaction_id=transaction_id).count()
+    )
+    assert entries_after_void == 2
+    assert client.get(f"/transactions/{transaction_id}", headers=headers).status_code == 404
+    listed_ids = {
+        item["id"] for item in client.get("/transactions/", headers=headers).json()
+    }
+    assert transaction_id not in listed_ids
+
+    repeat_delete = client.delete(f"/transactions/{transaction_id}", headers=headers)
+    assert repeat_delete.status_code == 404
+    assert db.query(Account).filter_by(id=10).one().balance == balance_after_create + 40
+    assert (
+        db.query(AccountLedgerEntry).filter_by(transaction_id=transaction_id).count()
+        == entries_after_void
+    )
+
+
+def test_transaction_update_commit_failure_rolls_back_transaction_and_ledger(ledger_api):
+    client, db, headers = ledger_api
+    create_response = client.post(
+        "/transactions/",
+        json={
+            "account_id": 10,
+            "amount": "25.00",
+            "transaction_type": "expense",
+            "description": "Original",
+            "category": "shopping",
+            "transaction_date": "2026-02-04",
+        },
+        headers=headers,
+    )
+    transaction_id = create_response.json()["id"]
+    before_balance = db.query(Account).filter_by(id=10).one().balance
+    before_count = db.query(AccountLedgerEntry).filter_by(account_id=10).count()
+
+    def fail_commit(_session):
+        raise RuntimeError("simulated commit failure")
+
+    event.listen(db, "before_commit", fail_commit)
+    try:
+        response = client.patch(
+            f"/transactions/{transaction_id}",
+            json={"amount": "35.00", "description": "Should roll back"},
+            headers=headers,
+        )
+    finally:
+        event.remove(db, "before_commit", fail_commit)
+
+    assert response.status_code == 500
+    db.expire_all()
+    stored_transaction = db.query(Transaction).filter_by(id=transaction_id).one()
+    assert stored_transaction.amount == Decimal("25.00")
+    assert stored_transaction.description == "Original"
+    assert db.query(Account).filter_by(id=10).one().balance == before_balance
+    assert db.query(AccountLedgerEntry).filter_by(account_id=10).count() == before_count
+
+
 def _create_legacy_schema(connection):
     connection.exec_driver_sql(
         """
@@ -336,6 +604,9 @@ def test_migration_preserves_existing_balances_and_reconciles(migrated_legacy_sc
 
     assert account_balances == {10: 1250, 11: 0, 12: -40}
     assert ledger_totals == account_balances
+    assert connection.execute(
+        text("SELECT COUNT(*) FROM transactions WHERE voided_at IS NOT NULL")
+    ).scalar_one() == 0
 
     entry_types = dict(
         connection.execute(
@@ -491,6 +762,30 @@ def test_downgrade_refuses_to_destroy_populated_ledger(migrated_legacy_schema):
     assert connection.execute(
         text("SELECT COUNT(*) FROM account_ledger_entries")
     ).scalar_one() > 0
+
+
+def test_transaction_downgrade_refuses_to_discard_void_history(
+    migrated_legacy_schema,
+):
+    connection = migrated_legacy_schema
+    context = MigrationContext.configure(connection)
+    savepoint = connection.begin_nested()
+
+    try:
+        connection.execute(
+            text("UPDATE transactions SET voided_at = now() WHERE id = 20")
+        )
+        with (
+            Operations.context(context),
+            pytest.raises(DBAPIError, match="voided transaction history exists"),
+        ):
+            transaction_migration.downgrade()
+    finally:
+        savepoint.rollback()
+
+    assert connection.execute(
+        text("SELECT voided_at FROM transactions WHERE id = 20")
+    ).scalar_one() is None
 
 
 def _assert_rejected(connection, statement, parameters):
