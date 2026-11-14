@@ -1,7 +1,8 @@
-from pydantic import BaseModel, ConfigDict, Field
-from typing import Literal, Optional
-from decimal import Decimal
 from datetime import datetime
+from decimal import Decimal
+from typing import Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class AccountCreate(BaseModel):
@@ -27,5 +28,13 @@ class AccountUpdate(BaseModel):
     account_type: Optional[Literal["checking", "savings", "credit", "investment"]] = None
     balance: Optional[Decimal] = Field(None, ge=0)
     currency: Optional[str] = Field(None, min_length=3, max_length=3)
+
+
+class AccountReconciliationResponse(BaseModel):
+    account_id: int
+    account_name: str
+    cached_balance: Decimal
+    ledger_balance: Decimal
+    difference: Decimal
 
 

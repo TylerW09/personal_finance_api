@@ -1,11 +1,15 @@
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from personal_finance_api.database import get_db
 from personal_finance_api.dependencies import get_current_user
-from personal_finance_api.models import Account, User
+from personal_finance_api.models import Account, AccountLedgerEntry, User
 from personal_finance_api.schemas.account import (
     AccountCreate,
+    AccountReconciliationResponse,
     AccountResponse,
     AccountUpdate,
 )
@@ -52,10 +56,53 @@ def get_accounts(
     current_user: User = Depends(get_current_user)
 ):
     db_accounts = db.query(Account).filter(
-        Account.user_id == current_user.id
+        Account.user_id == current_user.id,
+        Account.archived_at.is_(None),
     ).all()
 
     return db_accounts
+
+
+@router.get(
+    "/reconciliation",
+    response_model=list[AccountReconciliationResponse],
+)
+def reconcile_accounts(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return mismatches where ledger sum differs from the cached balance.
+
+    The ledger total sums every signed entry for an account, including opening
+    balances, adjustments, transaction postings, and reversals. Archived accounts
+    are included; ``difference`` is ledger balance minus cached balance.
+    """
+    ledger_totals = (
+        db.query(
+            AccountLedgerEntry.account_id.label("account_id"),
+            func.sum(AccountLedgerEntry.signed_amount).label("ledger_balance"),
+        )
+        .group_by(AccountLedgerEntry.account_id)
+        .subquery()
+    )
+    ledger_balance = func.coalesce(ledger_totals.c.ledger_balance, 0)
+    discrepancies = (
+        db.query(
+            Account.id.label("account_id"),
+            Account.account_name,
+            Account.balance.label("cached_balance"),
+            ledger_balance.label("ledger_balance"),
+            (ledger_balance - Account.balance).label("difference"),
+        )
+        .outerjoin(ledger_totals, ledger_totals.c.account_id == Account.id)
+        .filter(
+            Account.user_id == current_user.id,
+            Account.balance != ledger_balance,
+        )
+        .order_by(Account.id)
+        .all()
+    )
+    return [dict(row._mapping) for row in discrepancies]
 
 
 @router.get("/{account_id}", response_model=AccountResponse)
@@ -69,6 +116,7 @@ def get_account(
         .filter(
             Account.id == account_id,
             Account.user_id == current_user.id,
+            Account.archived_at.is_(None),
         )
         .first()
     )
@@ -108,6 +156,7 @@ def update_account(
         .filter(
             Account.id == account_id,
             Account.user_id == current_user.id,
+            Account.archived_at.is_(None),
         )
         .with_for_update()
         .populate_existing()
@@ -154,10 +203,17 @@ def delete_account(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    db_account = db.query(Account).filter(
-        Account.id == account_id,
-        Account.user_id == current_user.id
-    ).first()
+    db_account = (
+        db.query(Account)
+        .filter(
+            Account.id == account_id,
+            Account.user_id == current_user.id,
+            Account.archived_at.is_(None),
+        )
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
 
     if db_account is None:
         raise HTTPException(
@@ -165,8 +221,12 @@ def delete_account(
             detail="Account not found"
         )
 
-    db.delete(db_account)
-    db.commit()
+    try:
+        db_account.archived_at = datetime.now(UTC)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return Response(status_code=204)
 

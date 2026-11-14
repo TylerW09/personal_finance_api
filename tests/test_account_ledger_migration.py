@@ -40,6 +40,18 @@ TRANSACTION_MIGRATION_SPEC = importlib.util.spec_from_file_location(
 assert TRANSACTION_MIGRATION_SPEC and TRANSACTION_MIGRATION_SPEC.loader
 transaction_migration = importlib.util.module_from_spec(TRANSACTION_MIGRATION_SPEC)
 TRANSACTION_MIGRATION_SPEC.loader.exec_module(transaction_migration)
+ARCHIVE_MIGRATION_PATH = (
+    Path(__file__).parents[1]
+    / "alembic"
+    / "versions"
+    / "84d8c61fa3b2_archive_accounts.py"
+)
+ARCHIVE_MIGRATION_SPEC = importlib.util.spec_from_file_location(
+    "account_archive_migration", ARCHIVE_MIGRATION_PATH
+)
+assert ARCHIVE_MIGRATION_SPEC and ARCHIVE_MIGRATION_SPEC.loader
+archive_migration = importlib.util.module_from_spec(ARCHIVE_MIGRATION_SPEC)
+ARCHIVE_MIGRATION_SPEC.loader.exec_module(archive_migration)
 
 
 @pytest.fixture
@@ -61,6 +73,7 @@ def migrated_legacy_schema():
         with Operations.context(context):
             ledger_migration.upgrade()
             transaction_migration.upgrade()
+            archive_migration.upgrade()
 
         yield connection
     finally:
@@ -149,6 +162,70 @@ def test_account_creation_commit_failure_rolls_back_account_and_opening_entry(le
         .count()
         == 0
     )
+
+
+def test_account_delete_archives_without_removing_financial_history(ledger_api):
+    client, db, headers = ledger_api
+    original_balance = db.query(Account).filter_by(id=10).one().balance
+    original_entry_count = db.query(AccountLedgerEntry).filter_by(account_id=10).count()
+    original_transaction_count = db.query(Transaction).filter_by(account_id=10).count()
+
+    response = client.delete("/accounts/10", headers=headers)
+
+    assert response.status_code == 204
+    db.expire_all()
+    account = db.query(Account).filter_by(id=10).one()
+    assert account.archived_at is not None
+    assert account.balance == original_balance
+    assert db.query(AccountLedgerEntry).filter_by(account_id=10).count() == original_entry_count
+    assert db.query(Transaction).filter_by(account_id=10).count() == original_transaction_count
+
+    listed_accounts = client.get("/accounts/", headers=headers).json()
+    assert 10 not in {item["id"] for item in listed_accounts}
+    assert client.get("/accounts/10", headers=headers).status_code == 404
+
+    # Archived transaction history remains readable, but cannot be financially
+    # changed after the account has been archived.
+    assert client.get("/transactions/20", headers=headers).status_code == 200
+    assert client.patch(
+        "/transactions/20", json={"amount": "510.00"}, headers=headers
+    ).status_code == 409
+    assert client.delete("/transactions/20", headers=headers).status_code == 409
+    assert client.post(
+        "/transactions/",
+        json={
+            "account_id": 10,
+            "amount": "5.00",
+            "transaction_type": "income",
+            "description": "Rejected for archived account",
+            "category": "income",
+            "transaction_date": "2026-02-07",
+        },
+        headers=headers,
+    ).status_code == 404
+    assert client.delete("/accounts/10", headers=headers).status_code == 404
+
+
+def test_reconciliation_finds_discrepancies_including_archived_accounts(ledger_api):
+    client, db, headers = ledger_api
+    assert client.get("/accounts/reconciliation", headers=headers).json() == []
+
+    archive_response = client.delete("/accounts/12", headers=headers)
+    assert archive_response.status_code == 204
+    db.execute(text("UPDATE accounts SET balance = balance + 1 WHERE id = 12"))
+
+    response = client.get("/accounts/reconciliation", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == [
+        {
+            "account_id": 12,
+            "account_name": "Overdrawn",
+            "cached_balance": "-39.00",
+            "ledger_balance": "-40.00",
+            "difference": "-1.00",
+        }
+    ]
 
 
 def test_balance_patch_posts_signed_adjustment_and_metadata_only_posts_none(ledger_api):
@@ -785,6 +862,28 @@ def test_transaction_downgrade_refuses_to_discard_void_history(
 
     assert connection.execute(
         text("SELECT voided_at FROM transactions WHERE id = 20")
+    ).scalar_one() is None
+
+
+def test_account_archive_downgrade_refuses_to_discard_archive_state(
+    migrated_legacy_schema,
+):
+    connection = migrated_legacy_schema
+    context = MigrationContext.configure(connection)
+    savepoint = connection.begin_nested()
+
+    try:
+        connection.execute(text("UPDATE accounts SET archived_at = now() WHERE id = 10"))
+        with (
+            Operations.context(context),
+            pytest.raises(DBAPIError, match="archived account history exists"),
+        ):
+            archive_migration.downgrade()
+    finally:
+        savepoint.rollback()
+
+    assert connection.execute(
+        text("SELECT archived_at FROM accounts WHERE id = 10")
     ).scalar_one() is None
 
 

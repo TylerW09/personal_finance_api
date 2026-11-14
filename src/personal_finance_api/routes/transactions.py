@@ -97,6 +97,8 @@ def _locked_owned_transaction(
     )
     if account is None:
         raise HTTPException(status_code=404, detail="Transaction not found")
+    if account.archived_at is not None:
+        raise HTTPException(status_code=409, detail="Account is archived")
 
     # Re-read after obtaining the account lock. FOR UPDATE serializes edits to
     # this transaction, and the active-row predicate prevents duplicate voids.
@@ -127,6 +129,7 @@ def create_transaction(
         .filter(
             Account.id == transaction.account_id,
             Account.user_id == current_user.id,
+            Account.archived_at.is_(None),
         )
         .with_for_update()
         .populate_existing()

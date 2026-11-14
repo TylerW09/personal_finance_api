@@ -37,3 +37,9 @@ def test_transaction_model_declares_nullable_void_timestamp():
     from personal_finance_api.models import Transaction
 
     assert Transaction.__table__.c.voided_at.nullable
+
+
+def test_account_model_declares_nullable_archive_timestamp():
+    from personal_finance_api.models import Account
+
+    assert Account.__table__.c.archived_at.nullable

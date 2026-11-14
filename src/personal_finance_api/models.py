@@ -39,6 +39,7 @@ class Account(Base):
     balance = Column(Numeric(12, 2), nullable=False, server_default="0.00")
     currency = Column(String(3), nullable=False, server_default="USD")
     created_at = Column(DateTime, nullable=False, server_default=func.now())
+    archived_at = Column(DateTime(timezone=True), nullable=True)
     user = relationship("User", back_populates="accounts")
     transactions = relationship("Transaction", back_populates="account")
 
