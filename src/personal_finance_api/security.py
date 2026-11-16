@@ -1,20 +1,13 @@
-from pwdlib import PasswordHash
 import os
-from datetime import datetime, timedelta, timezone
-
-from fastapi.security import OAuth2PasswordBearer
+from datetime import UTC, datetime, timedelta
 
 import jwt
-from dotenv import load_dotenv
-
-load_dotenv()
-
+from fastapi.security import OAuth2PasswordBearer
+from pwdlib import PasswordHash
 
 SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
-ACCESS_TOKEN_EXPIRE_MINUTES = int(
-    os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
-)
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
 
 if not SECRET_KEY:
     raise ValueError("JWT_SECRET_KEY is not configured")
@@ -32,7 +25,7 @@ def verify_password(password: str, hashed_password: str) -> bool:
 
 def create_access_token(data: dict):
     to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    expire = datetime.now(UTC) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
@@ -45,4 +38,3 @@ def verify_access_token(token: str):
 
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="users/login")
-       

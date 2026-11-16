@@ -16,11 +16,11 @@ from fastapi import Request
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
 from alembic import command
-from personal_finance_api import database as database_config
-from personal_finance_api.database import get_db
+from personal_finance_api.database import get_db, validate_test_database_connection
 from personal_finance_api.main import app
 from personal_finance_api.models import (
     Account,
@@ -33,7 +33,6 @@ from personal_finance_api.services.ledger import post_account_entry
 
 ROOT = Path(__file__).parents[1]
 TEST_PORT = 5434
-TEST_DATABASE_NAME = os.getenv("POSTGRES_TEST_DB") or "personal_finance_test"
 SCHEMA_PREFIX = "pfa_concurrency_"
 LOCK_TIMEOUT_SECONDS = 8
 STATEMENT_TIMEOUT_SECONDS = 15
@@ -51,14 +50,15 @@ def _test_database_url() -> URL:
         raise RuntimeError("Concurrency tests require TEST_DATABASE_URL")
 
     url = make_url(configured_url)
+    configured_name = os.getenv("TEST_DATABASE_NAME")
+    if not configured_name:
+        raise RuntimeError("Concurrency tests require TEST_DATABASE_NAME")
     if not url.drivername.startswith("postgresql"):
         raise RuntimeError("Concurrency tests require PostgreSQL")
     if url.host not in {"localhost", "127.0.0.1", "::1"}:
         raise RuntimeError("Concurrency tests require the local Compose test service")
-    if url.database != TEST_DATABASE_NAME:
-        raise RuntimeError(
-            "TEST_DATABASE_URL does not name the configured test database"
-        )
+    if url.database != configured_name:
+        raise RuntimeError("TEST_DATABASE_URL does not name TEST_DATABASE_NAME")
 
     # Compose maps the dedicated db-test service to host port 5434. Normalize
     # the URL here because the sample environment has historically used 5433.
@@ -78,6 +78,28 @@ def _test_database_url() -> URL:
 
     if url.port != TEST_PORT:
         raise RuntimeError("Concurrency tests must use the Compose db-test port")
+    return url
+
+
+def _test_migration_database_url() -> URL:
+    configured_url = os.getenv("TEST_MIGRATION_DATABASE_URL")
+    if not configured_url:
+        raise RuntimeError("Concurrency tests require TEST_MIGRATION_DATABASE_URL")
+    url = make_url(configured_url)
+    configured_name = os.getenv("TEST_DATABASE_NAME")
+    if not configured_name:
+        raise RuntimeError("Concurrency tests require TEST_DATABASE_NAME")
+    if (
+        not url.drivername.startswith("postgresql")
+        or url.host not in {"localhost", "127.0.0.1", "::1"}
+        or url.database != configured_name
+    ):
+        raise RuntimeError(
+            "TEST_MIGRATION_DATABASE_URL must target the local Compose test database"
+        )
+    url = url.set(port=TEST_PORT).update_query_dict({"connect_timeout": "5"})
+    if url.port != TEST_PORT:
+        raise RuntimeError("Migration tests must use the Compose db-test port")
     return url
 
 
@@ -128,24 +150,15 @@ def _public_catalog_snapshot(connection) -> tuple[tuple, ...]:
 
 
 def _upgrade_schema_with_alembic(schema_name: str, target_url: URL) -> tuple[str, ...]:
-    original_database_url = database_config.DATABASE_URL
     original_pgoptions = os.environ.get("PGOPTIONS")
     original_app_env = os.environ.get("APP_ENV")
     original_test_url = os.environ.get("TEST_DATABASE_URL")
+    original_test_migration_url = os.environ.get("TEST_MIGRATION_DATABASE_URL")
     observed_schemas: list[str] = []
-
-    def record_migration_connection_schema(dbapi_connection, _connection_record):
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("SELECT current_schema()")
-            observed_schemas.append(cursor.fetchone()[0])
-        finally:
-            cursor.close()
-
-    event.listen(Engine, "connect", record_migration_connection_schema)
-    database_config.DATABASE_URL = target_url.render_as_string(hide_password=False)
     os.environ["APP_ENV"] = "test"
-    os.environ["TEST_DATABASE_URL"] = target_url.render_as_string(hide_password=False)
+    os.environ["TEST_MIGRATION_DATABASE_URL"] = target_url.render_as_string(
+        hide_password=False
+    )
     # Exclude public while Alembic runs. If public is on the search path,
     # Alembic may discover and reuse its existing alembic_version table.
     os.environ["PGOPTIONS"] = f"-csearch_path={schema_name}"
@@ -153,9 +166,20 @@ def _upgrade_schema_with_alembic(schema_name: str, target_url: URL) -> tuple[str
     try:
         config = Config(str(ROOT / "alembic.ini"))
         command.upgrade(config, "head")
+        verification_engine = create_engine(target_url)
+        try:
+            with verification_engine.connect() as connection:
+                validate_test_database_connection(
+                    connection,
+                    url=target_url.render_as_string(hide_password=False),
+                )
+                connection.rollback()
+                observed_schemas.append(
+                    connection.execute(text("SELECT current_schema()")).scalar_one()
+                )
+        finally:
+            verification_engine.dispose()
     finally:
-        event.remove(Engine, "connect", record_migration_connection_schema)
-        database_config.DATABASE_URL = original_database_url
         if original_pgoptions is None:
             os.environ.pop("PGOPTIONS", None)
         else:
@@ -168,6 +192,10 @@ def _upgrade_schema_with_alembic(schema_name: str, target_url: URL) -> tuple[str
             os.environ.pop("TEST_DATABASE_URL", None)
         else:
             os.environ["TEST_DATABASE_URL"] = original_test_url
+        if original_test_migration_url is None:
+            os.environ.pop("TEST_MIGRATION_DATABASE_URL", None)
+        else:
+            os.environ["TEST_MIGRATION_DATABASE_URL"] = original_test_migration_url
 
     return tuple(observed_schemas)
 
@@ -175,6 +203,7 @@ def _upgrade_schema_with_alembic(schema_name: str, target_url: URL) -> tuple[str
 @dataclass
 class ConcurrencyDatabase:
     engine: Engine
+    migration_engine: Engine
     session_factory: sessionmaker
     schema_name: str
     user_id: int
@@ -208,8 +237,9 @@ class ConcurrencyDatabase:
 @pytest.fixture(scope="module")
 def concurrency_database():
     test_url = _test_database_url()
+    migration_url = _test_migration_database_url()
     admin_engine = create_engine(
-        test_url,
+        migration_url,
         pool_size=6,
         max_overflow=0,
         pool_timeout=5,
@@ -226,12 +256,26 @@ def concurrency_database():
 
     try:
         with admin_engine.connect() as connection:
+            validate_test_database_connection(
+                connection,
+                url=migration_url.render_as_string(hide_password=False),
+            )
+            connection.rollback()
             before_public = _public_catalog_snapshot(connection)
-            connection.exec_driver_sql(f'CREATE SCHEMA "{schema_name}"')
+            connection.exec_driver_sql(
+                f'CREATE SCHEMA "{schema_name}" AUTHORIZATION personal_finance_migrator'
+            )
+            connection.exec_driver_sql(
+                f'GRANT USAGE ON SCHEMA "{schema_name}" TO personal_finance_app'
+            )
+            connection.exec_driver_sql(
+                f'GRANT USAGE, CREATE ON SCHEMA "{schema_name}" '
+                "TO personal_finance_ledger_owner"
+            )
             connection.commit()
             schema_created = True
 
-        migration_schemas = _upgrade_schema_with_alembic(schema_name, test_url)
+        migration_schemas = _upgrade_schema_with_alembic(schema_name, migration_url)
         if not migration_schemas or any(
             schema != schema_name for schema in migration_schemas
         ):
@@ -253,11 +297,19 @@ def concurrency_database():
         )
 
         with schema_engine.connect() as connection:
+            validate_test_database_connection(
+                connection,
+                url=test_url.render_as_string(hide_password=False),
+            )
+            connection.rollback()
             current_schema = connection.execute(
                 text("SELECT current_schema()")
             ).scalar_one()
             assert current_schema == schema_name
 
+        # Migration metadata checks use the migration login. The runtime role
+        # intentionally has no SELECT grant on alembic_version.
+        with admin_engine.connect() as connection:
             version_schema = connection.execute(
                 text(
                     """
@@ -274,15 +326,16 @@ def concurrency_database():
             ).scalar_one()
             assert version_schema == schema_name
             version = connection.execute(
-                text("SELECT version_num FROM alembic_version")
+                text(f'SELECT version_num FROM "{schema_name}".alembic_version')
             ).scalar_one()
-            assert version == "c84f31a7d209"
+            assert version == "e95c4d1a7f30"
 
             required_tables = {
                 "users",
                 "accounts",
                 "transactions",
                 "account_ledger_entries",
+                "active_transaction_postings",
                 "alembic_version",
             }
             actual_tables = set(
@@ -315,6 +368,7 @@ def concurrency_database():
 
         context = ConcurrencyDatabase(
             engine=schema_engine,
+            migration_engine=admin_engine,
             session_factory=sessions,
             schema_name=schema_name,
             user_id=user_id,
@@ -463,6 +517,18 @@ def is_account_for_update(statement: str) -> bool:
     return "FROM ACCOUNTS" in normalized and "FOR UPDATE" in normalized
 
 
+def is_slot_lock_statement(statement: str) -> bool:
+    return "LOCK_ACTIVE_TRANSACTION_POSTING" in statement.upper()
+
+
+def is_transaction_insert(statement: str) -> bool:
+    return "INSERT INTO TRANSACTIONS" in statement.upper()
+
+
+def is_ledger_insert(statement: str) -> bool:
+    return "INSERT INTO ACCOUNT_LEDGER_ENTRIES" in statement.upper()
+
+
 class AccountLockGate:
     def __init__(self, engine: Engine, holder: str, waiter: str):
         self.engine = engine
@@ -477,17 +543,20 @@ class AccountLockGate:
     def before_cursor_execute(
         self, connection, _cursor, statement, _parameters, _context, _many
     ):
-        if connection.info.get(
-            "concurrency_worker"
-        ) == self.waiter and is_account_for_update(statement):
+        if connection.info.get("concurrency_worker") == self.waiter and (
+            is_account_for_update(statement)
+            or is_slot_lock_statement(statement)
+            or is_transaction_insert(statement)
+            or is_ledger_insert(statement)
+        ):
             self.waiter_attempting.set()
 
     def after_cursor_execute(
         self, connection, _cursor, statement, _parameters, _context, _many
     ):
-        if connection.info.get(
-            "concurrency_worker"
-        ) != self.holder or not is_account_for_update(statement):
+        if connection.info.get("concurrency_worker") != self.holder or not (
+            is_account_for_update(statement) or is_ledger_insert(statement)
+        ):
             return
         with self._guard:
             if self._holder_paused:
@@ -514,7 +583,7 @@ def _wait_until_blocked(
 ) -> None:
     deadline = time.monotonic() + BLOCKER_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
-        with database.engine.connect() as connection:
+        with database.migration_engine.connect() as connection:
             blockers = connection.execute(
                 text("SELECT pg_blocking_pids(:pid)"),
                 {"pid": waiter_pid},
@@ -616,11 +685,21 @@ def database_state(database: ConcurrencyDatabase, account_id: int) -> dict:
         )
         ledger_total = sum((entry.signed_amount for entry in entries), start=0)
         assert account.balance == ledger_total
+    with database.migration_engine.connect() as connection:
+        slot_rows = connection.execute(
+            text(
+                "SELECT transaction_id, account_id, ledger_entry_id "
+                f'FROM "{database.schema_name}".active_transaction_postings '
+                "WHERE account_id = :account_id ORDER BY transaction_id"
+            ),
+            {"account_id": account_id},
+        ).all()
         return {
             "account": account,
             "entries": entries,
             "transactions": transactions,
             "ledger_total": ledger_total,
+            "active_slots": slot_rows,
         }
 
 
@@ -671,6 +750,141 @@ def test_concurrent_transaction_creates_preserve_all_signed_postings(
         Decimal("100.00"),
     ]
     assert state["account"].balance == Decimal("1065.00")
+
+
+def test_runtime_role_permissions_and_server_default_opening_balance(
+    concurrency_database, monkeypatch
+):
+    database = concurrency_database
+    from personal_finance_api.routes import accounts as account_routes
+
+    observed_pre_opening_balance = []
+    original_post = account_routes.post_account_entry
+
+    def inspect_before_opening_post(session, **kwargs):
+        observed_pre_opening_balance.append(
+            session.execute(
+                text("SELECT balance FROM accounts WHERE id = :account_id"),
+                {"account_id": kwargs["account_id"]},
+            ).scalar_one()
+        )
+        return original_post(session, **kwargs)
+
+    monkeypatch.setattr(
+        account_routes, "post_account_entry", inspect_before_opening_post
+    )
+    response = request_as_worker(
+        database,
+        "runtime-account-create",
+        "POST",
+        "/accounts/",
+        payload={
+            "account_name": "Restricted runtime account",
+            "account_type": "checking",
+            "balance": "73.25",
+            "currency": "USD",
+        },
+    )
+    assert response.status_code == 201
+    assert observed_pre_opening_balance == [Decimal("0.00")]
+    account_id = response.json()["id"]
+    state = database_state(database, account_id)
+    assert state["account"].balance == Decimal("73.25")
+    assert sum(entry.entry_type == "opening_balance" for entry in state["entries"]) == 1
+
+    with database.session_factory() as session:
+        try:
+            with pytest.raises(DBAPIError):
+                session.execute(
+                    text("UPDATE accounts SET balance = balance + 1 WHERE id = :id"),
+                    {"id": account_id},
+                )
+        finally:
+            session.rollback()
+
+    with database.migration_engine.connect() as connection:
+        assert (
+            connection.execute(
+                text(
+                    "SELECT pg_has_role('personal_finance_app', "
+                    "'personal_finance_ledger_owner', 'MEMBER')"
+                )
+            ).scalar_one()
+            is False
+        )
+        assert (
+            connection.execute(
+                text(
+                    "SELECT has_schema_privilege('personal_finance_app', "
+                    ":schema_name, 'CREATE')"
+                ),
+                {"schema_name": database.schema_name},
+            ).scalar_one()
+            is False
+        )
+        assert (
+            connection.execute(
+                text(
+                    "SELECT has_column_privilege('personal_finance_app', "
+                    ":accounts, 'balance', 'INSERT')"
+                ),
+                {"accounts": f"{database.schema_name}.accounts"},
+            ).scalar_one()
+            is False
+        )
+        assert (
+            connection.execute(
+                text(
+                    "SELECT has_column_privilege('personal_finance_app', "
+                    ":accounts, 'balance', 'UPDATE')"
+                ),
+                {"accounts": f"{database.schema_name}.accounts"},
+            ).scalar_one()
+            is False
+        )
+        assert (
+            connection.execute(
+                text(
+                    "SELECT has_column_privilege('personal_finance_ledger_owner', "
+                    ":accounts, 'balance', 'UPDATE')"
+                ),
+                {"accounts": f"{database.schema_name}.accounts"},
+            ).scalar_one()
+            is True
+        )
+        assert (
+            connection.execute(
+                text(
+                    "SELECT has_table_privilege('personal_finance_ledger_owner', "
+                    ":accounts, 'UPDATE')"
+                ),
+                {"accounts": f"{database.schema_name}.accounts"},
+            ).scalar_one()
+            is False
+        )
+        membership = connection.execute(
+            text(
+                "SELECT membership.inherit_option, membership.set_option, "
+                "membership.admin_option "
+                "FROM pg_auth_members AS membership "
+                "JOIN pg_roles AS granted ON granted.oid = membership.roleid "
+                "JOIN pg_roles AS member ON member.oid = membership.member "
+                "WHERE granted.rolname = 'personal_finance_ledger_owner' "
+                "AND member.rolname = 'personal_finance_migrator'"
+            )
+        ).one()
+        assert tuple(membership) == (False, True, False)
+        function_owner = connection.execute(
+            text(
+                "SELECT owner.rolname FROM pg_proc AS function "
+                "JOIN pg_namespace AS namespace ON namespace.oid = function.pronamespace "
+                "JOIN pg_roles AS owner ON owner.oid = function.proowner "
+                "WHERE namespace.nspname = :schema_name "
+                "AND function.proname = 'apply_account_ledger_balance_secure'"
+            ),
+            {"schema_name": database.schema_name},
+        ).scalar_one()
+        assert function_owner == "personal_finance_ledger_owner"
 
 
 def test_concurrent_different_target_transaction_patches_re_read_committed_state(
@@ -1019,3 +1233,217 @@ def test_transaction_update_winning_archive_race_preserves_posting_history(
         Decimal("-60.00"),
     ]
     assert state["account"].balance == Decimal("940.00")
+
+
+def test_repeatable_read_direct_postings_serialize_on_unique_active_slot(
+    concurrency_database,
+):
+    database = concurrency_database
+    account_id = seed_account(database)
+    transaction_id = seed_transaction(
+        database,
+        account_id,
+        amount="100.00",
+        transaction_type="expense",
+    )
+    posting = next(
+        entry
+        for entry in database_state(database, account_id)["entries"]
+        if entry.transaction_id == transaction_id and entry.entry_type == "transaction"
+    )
+
+    coordinator = database.migration_engine.connect()
+    coordinator_transaction = coordinator.begin()
+    coordinator.execute(
+        text(
+            f'SELECT id FROM "{database.schema_name}".accounts '
+            "WHERE id = :account_id FOR UPDATE"
+        ),
+        {"account_id": account_id},
+    ).one()
+    coordinator_pid = coordinator.execute(text("SELECT pg_backend_pid()")).scalar_one()
+    first_ready = threading.Event()
+    second_ready = threading.Event()
+    database.reset_worker_connections()
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pfa-slot-race")
+    first_future = None
+    second_future = None
+
+    def first_replacement():
+        session = database.session_factory()
+        try:
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+            session.execute(
+                text("SELECT amount FROM transactions WHERE id = :transaction_id"),
+                {"transaction_id": transaction_id},
+            )
+            backend_pid = session.execute(text("SELECT pg_backend_pid()")).scalar_one()
+            database.set_backend_pid("slot-holder", backend_pid)
+            first_ready.set()
+            session.execute(
+                text(
+                    "INSERT INTO account_ledger_entries "
+                    "(account_id, entry_type, signed_amount, transaction_id, "
+                    "reverses_entry_id, created_by_user_id, description) "
+                    "VALUES (:account_id, 'reversal', 100, :transaction_id, "
+                    ":posting_id, :user_id, 'Concurrency replacement reversal')"
+                ),
+                {
+                    "account_id": account_id,
+                    "transaction_id": transaction_id,
+                    "posting_id": posting.id,
+                    "user_id": database.user_id,
+                },
+            )
+            session.execute(
+                text("UPDATE transactions SET amount = 60 WHERE id = :transaction_id"),
+                {"transaction_id": transaction_id},
+            )
+            replacement_id = session.execute(
+                text(
+                    "INSERT INTO account_ledger_entries "
+                    "(account_id, entry_type, signed_amount, transaction_id, "
+                    "created_by_user_id, description) "
+                    "VALUES (:account_id, 'transaction', -60, :transaction_id, "
+                    ":user_id, 'Concurrency replacement posting') RETURNING id"
+                ),
+                {
+                    "account_id": account_id,
+                    "transaction_id": transaction_id,
+                    "user_id": database.user_id,
+                },
+            ).scalar_one()
+            session.commit()
+            return replacement_id
+        finally:
+            session.close()
+
+    def competing_posting():
+        session = database.session_factory()
+        try:
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+            stale_amount = session.execute(
+                text("SELECT amount FROM transactions WHERE id = :transaction_id"),
+                {"transaction_id": transaction_id},
+            ).scalar_one()
+            assert stale_amount == Decimal("100.00")
+            backend_pid = session.execute(text("SELECT pg_backend_pid()")).scalar_one()
+            database.set_backend_pid("slot-waiter", backend_pid)
+            second_ready.set()
+            try:
+                session.execute(
+                    text(
+                        "INSERT INTO account_ledger_entries "
+                        "(account_id, entry_type, signed_amount, transaction_id, "
+                        "created_by_user_id, description) "
+                        "VALUES (:account_id, 'transaction', -40, :transaction_id, "
+                        ":user_id, 'Competing stale-snapshot posting')"
+                    ),
+                    {
+                        "account_id": account_id,
+                        "transaction_id": transaction_id,
+                        "user_id": database.user_id,
+                    },
+                )
+            except DBAPIError as error:
+                sqlstate = getattr(error.orig, "sqlstate", None)
+                session.rollback()
+                return sqlstate, True
+            try:
+                session.commit()
+            except DBAPIError as error:
+                sqlstate = getattr(error.orig, "sqlstate", None)
+                session.rollback()
+                return sqlstate, True
+            return None, False
+        finally:
+            session.close()
+
+    failures: list[BaseException] = []
+    replacement_id = None
+    try:
+        first_future = executor.submit(first_replacement)
+        if not first_ready.wait(EVENT_TIMEOUT_SECONDS):
+            raise TimeoutError("First direct-SQL worker did not start")
+        first_pid = database.wait_for_backend_pid("slot-holder")
+        _wait_until_blocked(
+            database,
+            waiter_pid=first_pid,
+            holder_pid=coordinator_pid,
+        )
+
+        second_future = executor.submit(competing_posting)
+        if not second_ready.wait(EVENT_TIMEOUT_SECONDS):
+            raise TimeoutError("Second direct-SQL worker did not start")
+        second_pid = database.wait_for_backend_pid("slot-waiter")
+        _wait_until_blocked(
+            database,
+            waiter_pid=second_pid,
+            holder_pid=first_pid,
+        )
+
+        # Session 1 is waiting on the coordinator's account lock. Session 2 is
+        # blocked by Session 1 before it reaches the account-lock query, so this
+        # observation isolates the active-slot unique-index arbitration.
+        with database.migration_engine.connect() as observer:
+            first_blockers = observer.execute(
+                text("SELECT pg_blocking_pids(:pid)"), {"pid": first_pid}
+            ).scalar_one()
+            second_blockers = observer.execute(
+                text("SELECT pg_blocking_pids(:pid)"), {"pid": second_pid}
+            ).scalar_one()
+        assert coordinator_pid in first_blockers
+        assert first_pid in second_blockers
+        assert coordinator_pid not in second_blockers
+
+        coordinator_transaction.commit()
+        replacement_id = first_future.result(timeout=FUTURE_TIMEOUT_SECONDS)
+        sqlstate, posting_rejected = second_future.result(
+            timeout=FUTURE_TIMEOUT_SECONDS
+        )
+        assert sqlstate == "23505"
+        assert posting_rejected is True
+    except BaseException as error:  # noqa: BLE001 - report only after cleanup
+        failures.append(error)
+    finally:
+        if coordinator_transaction.is_active:
+            try:
+                coordinator_transaction.rollback()
+            except BaseException as error:  # noqa: BLE001
+                failures.append(error)
+        coordinator.close()
+        futures = [future for future in (first_future, second_future) if future]
+        done, not_done = wait(futures, timeout=FUTURE_TIMEOUT_SECONDS)
+        if not_done:
+            failures.append(
+                TimeoutError(f"{len(not_done)} direct-SQL worker(s) did not finish")
+            )
+        for future in done:
+            try:
+                future.result()
+            except BaseException as error:  # noqa: BLE001
+                failures.append(error)
+        try:
+            executor.shutdown(wait=True, cancel_futures=True)
+        except BaseException as error:  # noqa: BLE001
+            failures.append(error)
+
+    if failures:
+        if len(failures) == 1:
+            raise failures[0]
+        raise ExceptionGroup("Unique-slot concurrency failures", failures)
+
+    state = database_state(database, account_id)
+    history = [
+        entry for entry in state["entries"] if entry.transaction_id == transaction_id
+    ]
+    assert [entry.entry_type for entry in history] == [
+        "transaction",
+        "reversal",
+        "transaction",
+    ]
+    assert history[1].reverses_entry_id == history[0].id
+    assert history[2].id == replacement_id
+    assert state["transactions"][0].amount == Decimal("60.00")
+    assert state["account"].balance == Decimal("940.00")
+    assert state["active_slots"] == [(transaction_id, account_id, replacement_id)]

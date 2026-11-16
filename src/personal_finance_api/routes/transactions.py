@@ -1,8 +1,11 @@
+# FastAPI evaluates Depends defaults as dependency declarations.
+# ruff: noqa: B008
+
 from datetime import UTC, datetime
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from personal_finance_api.database import get_db
@@ -73,8 +76,8 @@ def _locked_owned_transaction(
     transaction_id: int,
     user_id: int,
 ) -> Transaction:
-    # This first lookup discovers the account only; it does not lock the
-    # transaction. All financial mutations lock the account before the row.
+    # This first lookup discovers identifiers only. The private database helper
+    # locks the active-posting slot before the account and transaction rows.
     account_id = (
         db.query(Transaction.account_id)
         .join(Account, Account.id == Transaction.account_id)
@@ -88,6 +91,11 @@ def _locked_owned_transaction(
     if account_id is None:
         raise HTTPException(status_code=404, detail="Transaction not found")
 
+    db.execute(
+        text("SELECT lock_active_transaction_posting(:transaction_id)"),
+        {"transaction_id": transaction_id},
+    )
+
     account = (
         db.query(Account)
         .filter(Account.id == account_id, Account.user_id == user_id)
@@ -100,8 +108,8 @@ def _locked_owned_transaction(
     if account.archived_at is not None:
         raise HTTPException(status_code=409, detail="Account is archived")
 
-    # Re-read after obtaining the account lock. FOR UPDATE serializes edits to
-    # this transaction, and the active-row predicate prevents duplicate voids.
+    # Re-read after slot and account locks. FOR UPDATE serializes edits, and
+    # the active-row predicate prevents duplicate voids after a competing commit.
     transaction = (
         db.query(Transaction)
         .filter(
@@ -124,6 +132,9 @@ def create_transaction(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    # This is an ownership precheck only. The ledger trigger acquires the
+    # active-slot lock first, then locks and validates the account before the
+    # transaction row; holding an account lock here would invert that order.
     account = (
         db.query(Account)
         .filter(
@@ -131,8 +142,6 @@ def create_transaction(
             Account.user_id == current_user.id,
             Account.archived_at.is_(None),
         )
-        .with_for_update()
-        .populate_existing()
         .first()
     )
     if account is None:
@@ -154,8 +163,10 @@ def create_transaction(
             transaction_id=db_transaction.id,
         )
         db.commit()
-    except Exception:
+    except Exception as error:
         db.rollback()
+        if "Archived accounts cannot receive ledger entries" in str(error):
+            raise HTTPException(status_code=404, detail="Account not found") from error
         raise
 
     db.refresh(db_transaction)

@@ -1,10 +1,15 @@
 from logging.config import fileConfig
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, pool
 
 import personal_finance_api.models  # noqa: F401
 from alembic import context
-from personal_finance_api.database import DATABASE_URL, Base
+from personal_finance_api.database import (
+    Base,
+    get_app_env,
+    select_migration_database_url,
+    validate_test_database_connection,
+)
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -20,6 +25,7 @@ if config.config_file_name is not None:
 # from myapp import mymodel
 # target_metadata = mymodel.Base.metadata
 target_metadata = Base.metadata
+MIGRATION_DATABASE_URL = select_migration_database_url(get_app_env())
 
 # other values from the config, defined by the needs of env.py,
 # can be acquired:
@@ -40,7 +46,7 @@ def run_migrations_offline() -> None:
 
     """
     context.configure(
-        url=DATABASE_URL,
+        url=MIGRATION_DATABASE_URL,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -50,25 +56,43 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-
-
 def run_migrations_online() -> None:
     """Run migrations in online mode."""
 
-    connectable = create_engine(DATABASE_URL)
+    app_env = get_app_env()
+    supplied_connection = config.attributes.get("connection")
+    if supplied_connection is not None:
+        if app_env == "test":
+            validate_test_database_connection(
+                supplied_connection,
+                url=MIGRATION_DATABASE_URL,
+            )
+        context.configure(
+            connection=supplied_connection,
+            target_metadata=target_metadata,
+        )
+        with context.begin_transaction():
+            context.run_migrations()
+        return
+
+    connectable = create_engine(
+        MIGRATION_DATABASE_URL,
+        poolclass=pool.NullPool,
+    )
 
     try:
         with connectable.connect() as connection:
-            context.configure(
-                connection=connection,
-                target_metadata=target_metadata
-            )
+            if app_env == "test":
+                validate_test_database_connection(
+                    connection,
+                    url=MIGRATION_DATABASE_URL,
+                )
+            context.configure(connection=connection, target_metadata=target_metadata)
 
             with context.begin_transaction():
                 context.run_migrations()
     finally:
         connectable.dispose()
-
 
 
 if context.is_offline_mode():

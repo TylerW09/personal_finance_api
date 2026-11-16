@@ -24,10 +24,11 @@ class User(Base):
     id = Column(Integer, primary_key=True)
     email = Column(String, unique=True, nullable=False)
     hashed_password = Column(String, nullable=False)
-    first_name = Column(String,  nullable=False)
+    first_name = Column(String, nullable=False)
     last_name = Column(String, nullable=False)
     created_at = Column(DateTime, nullable=False, server_default=func.now())
     accounts = relationship("Account", back_populates="user")
+
 
 class Account(Base):
     __tablename__ = "accounts"
@@ -39,7 +40,11 @@ class Account(Base):
     balance = Column(Numeric(12, 2), nullable=False, server_default="0.00")
     currency = Column(String(3), nullable=False, server_default="USD")
     created_at = Column(DateTime, nullable=False, server_default=func.now())
-    archived_at = Column(DateTime(timezone=True), nullable=True)
+    # Make ORM INSERTs omit the archival column. Its implicit PostgreSQL NULL
+    # default keeps account creation within the runtime role's column grants.
+    archived_at = Column(
+        DateTime(timezone=True), nullable=True, server_default=text("NULL")
+    )
     user = relationship("User", back_populates="accounts")
     transactions = relationship("Transaction", back_populates="account")
 
@@ -51,20 +56,27 @@ class Transaction(Base):
         UniqueConstraint("id", "account_id", name="uq_transactions_id_account_id"),
         CheckConstraint("amount > 0", name="check_transaction_amount_positive"),
         CheckConstraint(
-            "transaction_type IN ('income', 'expense')",
-            name="check_transaction_type"
+            "transaction_type IN ('income', 'expense')", name="check_transaction_type"
         ),
     )
 
     id = Column(Integer, primary_key=True)
-    account_id = Column(Integer, ForeignKey("accounts.id"), nullable=False)
+    account_id = Column(
+        Integer,
+        ForeignKey("accounts.id", deferrable=True, initially="DEFERRED"),
+        nullable=False,
+    )
     amount = Column(Numeric(12, 2), nullable=False)
     transaction_type = Column(String, nullable=False)
     description = Column(String, nullable=False)
     category = Column(String, nullable=False)
     transaction_date = Column(Date, nullable=False)
     created_at = Column(DateTime, nullable=False, server_default=func.now())
-    voided_at = Column(DateTime(timezone=True), nullable=True)
+    # Omitting this nullable field keeps runtime INSERTs within the permitted
+    # financial columns; PostgreSQL's implicit NULL default is sufficient.
+    voided_at = Column(
+        DateTime(timezone=True), nullable=True, server_default=text("NULL")
+    )
 
     account = relationship("Account", back_populates="transactions")
 
@@ -75,6 +87,12 @@ class AccountLedgerEntry(Base):
     __table_args__ = (
         UniqueConstraint(
             "id", "account_id", name="uq_account_ledger_entries_id_account_id"
+        ),
+        UniqueConstraint(
+            "id",
+            "account_id",
+            "transaction_id",
+            name="uq_account_ledger_entries_id_account_transaction",
         ),
         UniqueConstraint(
             "reverses_entry_id", name="uq_account_ledger_entries_reversal_target"
@@ -154,4 +172,39 @@ class AccountLedgerEntry(Base):
     reverses_entry_id = Column(Integer, nullable=True)
     created_by_user_id = Column(Integer, nullable=True)
     description = Column(String(255), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ActiveTransactionPosting(Base):
+    """Private current-posting projection used to serialize ledger writes."""
+
+    __tablename__ = "active_transaction_postings"
+
+    transaction_id = Column(Integer, primary_key=True)
+    account_id = Column(Integer, nullable=False)
+    ledger_entry_id = Column(Integer, nullable=True, unique=True)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["transaction_id", "account_id"],
+            ["transactions.id", "transactions.account_id"],
+            name="fk_active_postings_transaction_account",
+            ondelete="RESTRICT",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        ForeignKeyConstraint(
+            ["ledger_entry_id", "account_id", "transaction_id"],
+            [
+                "account_ledger_entries.id",
+                "account_ledger_entries.account_id",
+                "account_ledger_entries.transaction_id",
+            ],
+            name="fk_active_postings_ledger_account_transaction",
+            ondelete="RESTRICT",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+    )
